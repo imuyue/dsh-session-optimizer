@@ -85,6 +85,17 @@ export interface Text {
     }
   }
   readonly transfer: {
+    readonly automaticTitle: string
+    readonly automaticDescription: string
+    readonly overwriteDescription: string
+    readonly automaticLabel: string
+    readonly historyLabel: string
+    readonly phaseScanning: string
+    readonly phaseConverting: string
+    readonly phaseWaiting: string
+    readonly scanningIndeterminate: string
+    readonly scanSkipped: (count: number) => string
+    readonly progressLabel: string
     readonly directionLabel: string
     readonly rescan: string
     readonly scanning: string
@@ -117,6 +128,7 @@ export interface Text {
     readonly clearHistory: string
     readonly statusDone: string
     readonly statusRunning: string
+    readonly statusPartial: string
     readonly statusFailed: string
     readonly verified: string
     readonly failedCount: (count: number) => string
@@ -275,6 +287,17 @@ const ZH: Text = {
     columns: { session: '会话', events: '事件', size: '大小', share: '占比' },
   },
   transfer: {
+    automaticTitle: '自动迁移',
+    automaticDescription: '启用插件后会自动扫描当前有效会话，并转换到 SQLite。无需手动选择会话或启动转换。',
+    overwriteDescription: '转换采用覆盖模式；运行中的对话会等待结束后继续处理。',
+    automaticLabel: '自动迁移',
+    historyLabel: '转换记录',
+    phaseScanning: '正在扫描会话',
+    phaseConverting: '正在转换会话',
+    phaseWaiting: '等待任务继续',
+    scanningIndeterminate: '正在发现当前有效会话，扫描总数尚未确定。',
+    scanSkipped: (count) => `扫描时跳过 ${String(count)} 个会话`,
+    progressLabel: '自动迁移进度',
     directionLabel: '转换方向',
     rescan: '重新扫描',
     scanning: '扫描中…',
@@ -307,6 +330,7 @@ const ZH: Text = {
     clearHistory: '清空记录',
     statusDone: '已完成',
     statusRunning: '进行中',
+    statusPartial: '部分完成',
     statusFailed: '有失败',
     verified: '校验通过',
     failedCount: (count) => `${String(count)} 个失败`,
@@ -463,6 +487,17 @@ const EN: Text = {
     columns: { session: 'Conversation', events: 'Events', size: 'Size', share: 'Share' },
   },
   transfer: {
+    automaticTitle: 'Automatic migration',
+    automaticDescription: 'After the plugin is enabled, active conversations are scanned and converted to SQLite automatically. No manual selection or start action is needed.',
+    overwriteDescription: 'Migration uses overwrite mode. Conversations that are still running are handled after they finish.',
+    automaticLabel: 'Automatic migration',
+    historyLabel: 'Migration history',
+    phaseScanning: 'Scanning conversations',
+    phaseConverting: 'Converting conversations',
+    phaseWaiting: 'Waiting to continue',
+    scanningIndeterminate: 'Discovering active conversations; the total is not known yet.',
+    scanSkipped: (count) => `Skipped ${String(count)} conversations during scanning`,
+    progressLabel: 'Automatic migration progress',
     directionLabel: 'Direction',
     rescan: 'Rescan',
     scanning: 'Scanning…',
@@ -495,6 +530,7 @@ const EN: Text = {
     clearHistory: 'Clear history',
     statusDone: 'Completed',
     statusRunning: 'Running',
+    statusPartial: 'Partially completed',
     statusFailed: 'Failed',
     verified: 'Verified',
     failedCount: (count) => `${String(count)} failed`,

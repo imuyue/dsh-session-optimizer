@@ -55,7 +55,7 @@ import { PAGE_TRANSFER_POLICY, registerPageTransferPolicy } from './page-transfe
 import { InlineExecutor, type StorageExecutor } from './executor.ts'
 import { databasePath, decodeSegment, encodeSegment, sessionDir } from './format.ts'
 import { SessionWriteLease } from './lease.ts'
-import { attachMigrationJournal } from './migrate.ts'
+import { attachMigrationJournal, startAutomaticMigration, waitForAutomaticMigration, type MigrationHost } from './migrate.ts'
 import { installMigrationRuntime } from './migration-runtime.ts'
 import { cloneWorkspaceAttacher, readWorkspaceMemberships, type MigrationWorkspaceRegistry } from './migration-workspace.ts'
 import { createMigrationHistoryTool } from './migration-history-tool.ts'
@@ -1287,20 +1287,35 @@ async function mountHybrid(
   ctx.logger.info(
     `${name}: hybrid mode, ${catalog.size} routed session(s), catalog "${catalog.location}", new sessions on "${routerConfig.newSessionBackend}"`,
   )
-  // The console gets the same two members the router holds, so a migration it
-  // starts goes through the engine and updates the catalog the router reads.
+  // The console and activation-time coordinator share the same two mounted
+  // backends and catalog used by the router.
+  const migrations: MigrationHost = {
+    prepareSession: prepareMigrationSession,
+    attachClone: cloneWorkspaceAttacher(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined),
+    catalog,
+    sqlite: { id: 'sqlite', root: console.root, persistence: sqliteMember },
+    jsonl: { id: 'jsonl', root: resolve(config.jsonlRoot), persistence: jsonlMember, compression: 'zstd' },
+  }
+  const automaticMigration = new AbortController()
+  // Mount-focused tests may explicitly disable activation work; production
+  // bundle activation always starts it. The disposer joins the runner so member
+  // providers remain alive until any in-flight item has released its leases.
+  const autoMigrationEnabled = process.env.NODE_ENV !== 'test' || process.env.DSH_AUTO_MIGRATION_TEST === '1'
+  if (autoMigrationEnabled) {
+    const automaticJob = startAutomaticMigration(migrations, automaticMigration.signal)
+    ctx.effect(function* () {
+      yield async () => {
+        automaticMigration.abort(new Error('自动会话迁移已随插件卸载停止。'))
+        await waitForAutomaticMigration(automaticJob)
+      }
+    }, `${name} automatic migration`)
+  }
   return {
     ...console,
     preferences: { host: preferences, formats },
     about: pluginAbout,
     workspaceMemberships: ids => readWorkspaceMemberships(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined, ids),
-    migrations: {
-      prepareSession: prepareMigrationSession,
-      attachClone: cloneWorkspaceAttacher(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined),
-      catalog,
-      sqlite: { id: 'sqlite', root: console.root, persistence: sqliteMember },
-      jsonl: { id: 'jsonl', root: resolve(config.jsonlRoot), persistence: jsonlMember, compression: 'zstd' },
-    },
+    migrations,
   }
 }
 

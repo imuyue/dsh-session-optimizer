@@ -95,9 +95,10 @@ dsh-session-optimizer 把 JSONL 会话存储换成 SQLite，在 DSH Web 界面�
    ```
 
 3. 重启 DSH。插件会自动同时挂载 SQLite 和原有 JSONL 会话库；新会话默认写入
-   SQLite，控制台的“对话转换”无需再手动填写目标后端。
+   SQLite，并在后台扫描、校验和迁移已有有效会话。转换始终保留会话 ID，采用覆盖
+   模式；运行中的会话会等待安全空闲点，旧 JSONL 日志会移入 `.replaced/` 备份目录。
 
-已有会话不会自动搬迁，用命令行复制：
+控制台的“对话转换”页显示扫描、等待和转换进度。手动维护其他目录时仍可使用命令行：
 
 ```bash
 dsh-session-optimizer import --from ~/.dsh/sessions --to ~/.dsh/sessions-sqlite

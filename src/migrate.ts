@@ -41,7 +41,7 @@ import { existsSync } from 'node:fs'
 import { link, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import { SessionAlreadyOwnedError, type SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { SessionBackendCatalog, type SessionBackendId } from './catalog.ts'
 import { holdStore } from './store-lease.ts'
 import { SessionDatabase, ensureSessionDirectory, type LoadedHeader } from './database.ts'
@@ -65,6 +65,7 @@ import {
   publishDatabase,
   publishNewDatabase,
   readJsonlSession,
+  readSqliteCopy,
   readSqliteHeader,
   readSqliteSessionById,
   removeDatabase,
@@ -114,6 +115,10 @@ export interface MigrationOptions {
   readonly verify: boolean
   /** For `clone`: the id to assign, when a caller needs it to be reproducible. */
   readonly newSessionId?: string | undefined
+  /** Reject provider salvage and any source that does not have a complete current log. */
+  readonly strictSource?: boolean | undefined
+  /** Cancel an automatic coordinator when its owning plugin fiber unloads. */
+  readonly signal?: AbortSignal | undefined
 }
 
 export const DEFAULT_MIGRATION_OPTIONS: MigrationOptions = {
@@ -168,7 +173,7 @@ export interface MigrationHost {
   readonly catalog: SessionBackendCatalog
   readonly sqlite: MigrationBackend
   readonly jsonl: MigrationBackend
-  readonly prepareSession?: (id: string, notice?: (message?: string) => void) => Promise<void>
+  readonly prepareSession?: (id: string, notice?: (message?: string) => void, signal?: AbortSignal) => Promise<void>
   /** Called after a clone's files and route are committed, only for the mounted pair. */
   readonly attachClone?: (sourceId: string, targetId: string) => Promise<void>
 }
@@ -187,6 +192,10 @@ export interface MigrationJob {
   report?: MigrationReport
   error?: string
   notice?: string
+  /** Host-started migration created by enabling this plugin. */
+  automatic?: boolean
+  progress?: { phase: 'scanning' | 'converting'; completed: number; total?: number; failed?: number }
+  scanSkipped?: number
 }
 
 /**
@@ -199,6 +208,7 @@ export interface MigrationJob {
  * The file is a record, never an input to anything the engine decides.
  */
 const migrationJobs = new Map<string, MigrationJob>()
+const automaticMigrationRuns = new WeakMap<MigrationJob, Promise<void>>()
 const MIGRATION_HISTORY = 32
 /** Where the history lives, set by {@link attachMigrationJournal}. */
 let journalPath: string | undefined
@@ -358,14 +368,16 @@ export function startMigration(
 ): MigrationJob {
   const source = ends?.source ?? (direction === 'jsonl_to_sqlite' ? host.jsonl : host.sqlite)
   const target = ends?.target ?? (direction === 'jsonl_to_sqlite' ? host.sqlite : host.jsonl)
+  const jobId = `mig-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
   const job: MigrationJob = {
-    id: `mig-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
+    id: jobId,
     direction,
     mode: options.mode,
     sourceRoot: source.root,
     targetRoot: target.root,
     status: 'running',
     startedAt: Date.now(),
+    progress: { phase: 'converting', completed: 0 },
   }
   const historyEpoch = journalEpoch
   rememberMigration(job)
@@ -373,7 +385,7 @@ export function startMigration(
   const prepare = host.prepareSession === undefined ? undefined : async (id: string) => {
     mounted ??= (async () => await sameDirectory(source.root, host[source.id].root)
       || (options.mode === 'overwrite' && await sameDirectory(target.root, host[target.id].root)))()
-    if (await mounted) await host.prepareSession!(id, message => { job.notice = message })
+    if (await mounted) await host.prepareSession!(id, message => { job.notice = message }, options.signal)
   }
   let cloneMounted: Promise<boolean> | undefined
   const attachClone = host.attachClone === undefined ? undefined : async (sourceId: string, targetId: string) => {
@@ -386,7 +398,11 @@ export function startMigration(
     const effectiveTarget = target.id === 'jsonl' && mountedTarget.compression !== undefined
       && await sameDirectory(target.root, mountedTarget.root)
       ? { ...target, compression: mountedTarget.compression } : target
-    return runMigration(host.catalog, source, effectiveTarget, options, prepare, attachClone)
+    return runMigration(host.catalog, source, effectiveTarget, options, prepare, attachClone, report => {
+      job.report = report
+      job.progress = { phase: 'converting', completed: completedItems(report), total: report.items.length }
+      if (journalEpoch === historyEpoch && migrationJobs.get(job.id) === job) rememberMigration(job)
+    }, job.id)
   }
   void run()
     .then((report) => {
@@ -405,6 +421,187 @@ export function startMigration(
       if (journalEpoch === historyEpoch && migrationJobs.get(job.id) === job) rememberMigration(job)
     })
   return job
+}
+
+function completedItems(report: MigrationReport): number {
+  return report.items.filter(item => item.status === 'migrated' || item.status === 'failed'
+    || (item.status === 'skipped' && item.error === undefined)).length
+}
+
+function reportForJob(job: MigrationJob, report: MigrationReport): MigrationReport {
+  return job.automatic ? { ...report, items: report.items.slice(-JOURNAL_ITEMS) } : report
+}
+
+/** Start the one-time JSONL → SQLite migration owned by a mounted hybrid plugin. */
+export function startAutomaticMigration(host: MigrationHost, signal?: AbortSignal): MigrationJob {
+  const source = host.jsonl, target = host.sqlite
+  const active = [...migrationJobs.values()].find(job => job.automatic === true && job.status === 'running'
+    && job.sourceRoot === source.root && job.targetRoot === target.root)
+  if (active !== undefined) return active
+
+  const startedAt = Date.now()
+  const jobId = `auto-${startedAt.toString(36)}-${randomUUID().slice(0, 8)}`
+  const job: MigrationJob = {
+    id: jobId,
+    direction: 'jsonl_to_sqlite',
+    mode: 'overwrite',
+    sourceRoot: source.root,
+    targetRoot: target.root,
+    status: 'running',
+    startedAt,
+    automatic: true,
+    progress: { phase: 'scanning', completed: 0 },
+    report: {
+      migrationId: jobId,
+      mode: 'overwrite', sourceBackend: 'jsonl', targetBackend: 'sqlite',
+      sourceRoot: source.root, targetRoot: target.root, startedAt, status: 'running', items: [],
+    },
+  }
+  const historyEpoch = journalEpoch
+  rememberMigration(job)
+
+  const publish = (): void => {
+    if (journalEpoch === historyEpoch && migrationJobs.get(job.id) === job) rememberMigration(job)
+  }
+  const finish = (report: MigrationReport): void => {
+    job.report = reportForJob(job, report)
+    job.status = report.status
+    job.error = report.error
+    job.finishedAt = Date.now()
+    job.progress = { phase: 'converting', completed: completedItems(report), total: report.items.length,
+      failed: report.items.filter(item => item.status === 'failed').length }
+    publish()
+  }
+  const fail = (error: unknown): void => {
+    const message = error instanceof Error ? error.message : String(error)
+    const current = job.report
+    const hasCompleted = current?.items.some(item => item.status === 'migrated') === true
+    job.status = hasCompleted ? 'partial' : 'failed'
+    job.error = message
+    if (current !== undefined) job.report = {
+      ...current,
+      status: hasCompleted ? 'partial' : 'failed',
+      error: message,
+      finishedAt: Date.now(),
+      items: current.items.slice(-JOURNAL_ITEMS),
+    }
+    job.finishedAt = Date.now()
+    publish()
+  }
+
+  const running = (async () => {
+    const persistence = source.persistence
+    const targetPersistence = target.persistence
+    if (persistence === undefined || targetPersistence === undefined) throw new MigrationError('自动迁移需要同时挂载 JSONL 和 SQLite 后端。')
+    const targetStore = targetPersistence
+
+    signal?.throwIfAborted()
+    // The provider list, not directory names, defines session identities. It
+    // excludes orphan files and stray directories that the manual diagnostic
+    // picker intentionally keeps visible.
+    const listed = await persistence.list(signal === undefined ? undefined : { signal })
+    const materialized = listed.filter(snapshot => snapshot.location?.kind === 'jsonl'
+      && typeof snapshot.location.path === 'string')
+    job.progress = { phase: 'scanning', completed: 0, total: materialized.length }
+    publish()
+
+    const selected = new Set<string>()
+    let cursor = 0, scanned = 0
+    let skipped = 0
+    async function scanWorker(): Promise<void> {
+      while (true) {
+        signal?.throwIfAborted()
+        const index = cursor++
+        const snapshot = materialized[index]
+        if (snapshot === undefined) return
+        const id = String(snapshot.header.id)
+        try {
+          if (snapshot.header.cwd === undefined || snapshot.header.cwd === '' || id === '') {
+            skipped++
+            continue
+          }
+          const copy = await readJsonlSession(source.root, id)
+          if (copy === undefined || copy.problem !== undefined || copy.incomplete === true
+            || String(copy.header.id) !== id || copy.header.cwd === undefined || copy.header.cwd === '') {
+            skipped++
+            continue
+          }
+          storableHeader(copy.header)
+          // This is the root the official list uses when route metadata is absent.
+          // A readable SQLite copy already there is authoritative; a JSONL route
+          // remains authoritative and is deliberately copied over it instead.
+          const route = host.catalog.backendOf(id)
+          const targetSnapshot = await targetStore.stat(id as SessionId).catch(() => undefined)
+          const targetCopy = targetSnapshot?.location?.kind === 'sqlite' && route !== 'jsonl'
+            ? await readSqliteCopy(targetSnapshot.location.path, 'strict', {
+              force: false, verify: false, digest: false, readOnlySources: true,
+            }).catch(() => undefined)
+            : undefined
+          const targetIsValid = targetCopy !== undefined && !targetCopy.incomplete
+            && String(targetCopy.header.id) === id && targetCopy.header.cwd !== undefined
+            && targetCopy.state === 'ready' && !targetCopy.torn
+          const targetIsPending = targetSnapshot !== undefined && targetSnapshot.location === undefined
+          if (route !== 'jsonl' && (targetIsValid || targetIsPending)) skipped++
+          else selected.add(id)
+        } catch {
+          // A source that stopped being readable during the scan is excluded; it
+          // can be picked up by a later activation after the file is repaired.
+          skipped++
+        } finally {
+          scanned++
+          job.progress = { phase: 'scanning', completed: scanned, total: materialized.length }
+          job.scanSkipped = skipped
+          publish()
+        }
+      }
+    }
+    await Promise.all([scanWorker(), scanWorker(), scanWorker()])
+    signal?.throwIfAborted()
+
+    const ids = [...selected]
+    job.notice = skipped > 0 ? `${skipped} 个无效、未持久化或已在 SQLite 中生效的会话未转换。` : undefined
+    job.progress = { phase: 'converting', completed: 0, total: ids.length }
+    job.report = {
+      migrationId: job.id,
+      mode: 'overwrite', sourceBackend: 'jsonl', targetBackend: 'sqlite',
+      sourceRoot: source.root, targetRoot: target.root, startedAt, status: 'running', items: [],
+    }
+    publish()
+    if (ids.length === 0) {
+      job.report.status = 'completed'
+      job.report.finishedAt = Date.now()
+      job.finishedAt = Date.now()
+      job.status = 'completed'
+      publish()
+      return
+    }
+
+    const prepareSession = host.prepareSession === undefined ? undefined : async (id: string, notice?: (message?: string) => void) => {
+      if (await sameDirectory(source.root, host.jsonl.root) || await sameDirectory(target.root, host.sqlite.root)) {
+        await host.prepareSession!(id, message => {
+          job.notice = message
+          publish()
+          notice?.(message)
+        }, signal)
+      }
+    }
+    const report = await runMigration(host.catalog, source, target, {
+      mode: 'overwrite', verify: true, sessions: ids, strictSource: true, signal,
+    }, prepareSession, undefined, current => {
+      job.report = reportForJob(job, current)
+      job.progress = { phase: 'converting', completed: completedItems(current), total: current.items.length,
+        failed: current.items.filter(item => item.status === 'failed').length }
+      publish()
+    }, job.id)
+    finish(report)
+  })().catch(fail)
+  automaticMigrationRuns.set(job, running)
+  return job
+}
+
+/** Wait for the automatic coordinator to leave mounted backends before unload. */
+export async function waitForAutomaticMigration(job: MigrationJob): Promise<void> {
+  await automaticMigrationRuns.get(job)
 }
 
 function headerForClone(header: SessionHeader, id: SessionId): SessionHeader {
@@ -929,6 +1126,8 @@ export async function runMigration(
   options: MigrationOptions = DEFAULT_MIGRATION_OPTIONS,
   prepareSession?: (id: string) => Promise<void>,
   attachClone?: (sourceId: string, targetId: string) => Promise<void>,
+  onProgress?: (report: MigrationReport) => void,
+  migrationId?: string,
 ): Promise<MigrationReport> {
   if (source.id === target.id) {
     throw new MigrationError(`source and target are both "${source.id}"; a migration needs two backends`)
@@ -938,7 +1137,7 @@ export async function runMigration(
   }
   const startedAt = Date.now()
   const report: MigrationReport = {
-    migrationId: `mig-${startedAt.toString(36)}-${randomUUID().slice(0, 8)}`,
+    migrationId: migrationId ?? `mig-${startedAt.toString(36)}-${randomUUID().slice(0, 8)}`,
     mode: options.mode,
     sourceBackend: source.id,
     targetBackend: target.id,
@@ -948,6 +1147,7 @@ export async function runMigration(
     status: 'running',
     items: [],
   }
+  const publishProgress = (): void => { try { onProgress?.(report) } catch { /* Progress observers cannot change migration results. */ } }
   const encoding: JsonlCompression = target.id === 'jsonl'
     ? target.compression ?? await detectCompression(target.root)
     : 'none'
@@ -968,6 +1168,7 @@ export async function runMigration(
         ? `the ${source.id} backend at "${source.root}" holds no sessions`
         : `none of the ${wanted.size} selected sessions are stored by the ${source.id} backend at "${source.root}"`
     report.finishedAt = Date.now()
+    publishProgress()
     return report
   }
   // One name cannot label several copies: the second clone would overwrite the
@@ -977,11 +1178,27 @@ export async function runMigration(
     report.status = 'failed'
     report.error = `newSessionId names one copy, but ${selected.length} sessions are selected; select one session or let the run assign ids`
     report.finishedAt = Date.now()
+    publishProgress()
     return report
   }
 
   const prepared = new Set<string>()
   const prepareOnce = async (id: string) => { if (!prepared.has(id)) { await prepareSession?.(id); prepared.add(id) } }
+  const leaseSourceWhenIdle = async (sourceBackend: MigrationBackend, entry: SourceSession): Promise<{ release(): Promise<void> }> => {
+    for (;;) {
+      options.signal?.throwIfAborted()
+      await prepareOnce(entry.id)
+      try {
+        return await acquireSourceLease(sourceBackend, entry)
+      } catch (error) {
+        if (options.strictSource !== true || !(error instanceof SessionAlreadyOwnedError)) throw error
+        // An Agent can be resumed between the idle check and the OS/provider
+        // lease. Recheck its official lifecycle instead of failing this session.
+        prepared.delete(entry.id)
+        await new Promise<void>(resolve => setTimeout(resolve, 250))
+      }
+    }
+  }
   const entries = new Map(selected.map(entry => [entry.id, entry]))
   const candidatesFor = (id: string, explicit: boolean) => explicit ? [source] : catalog.backendOf(id) === target.id ? [target, source] : [source, target]
   const factCache = new Map<string, Map<string, string> | undefined>()
@@ -1025,6 +1242,10 @@ export async function runMigration(
       for (const backend of candidates) {
         const copy = await readSource(backend, id)
         if (copy === undefined) continue
+        if (options.strictSource === true && (copy.problem !== undefined || copy.incomplete === true
+          || String(copy.header.id) !== id || copy.header.cwd === undefined)) {
+          throw new MigrationError(`the source session is not a complete, visible DSH conversation (${id})`)
+        }
         let path = explicit ? entries.get(id)?.path : undefined
         if (path === undefined && backend.id === 'jsonl') path = (await findJsonlArtifact(backend.root, id))?.path
         if (path === undefined && backend.id === 'sqlite') {
@@ -1041,35 +1262,53 @@ export async function runMigration(
   } catch (error) {
     const problem = error instanceof Error ? error.message : String(error)
     for (const entry of selected) report.items.push({ sourceSession: entry.id, targetSession: options.newSessionId ?? entry.id, status: 'failed', expected: 0, transferred: 0, error: problem })
-    report.status = 'failed'; report.error = problem; report.finishedAt = Date.now(); return report
+    report.status = 'failed'; report.error = problem; report.finishedAt = Date.now(); publishProgress(); return report
   }
   const work: Array<{ entry: SourceSession; source: MigrationBackend; targetId: string; node: CloneNode }> = tree.nodes.map(node => ({
     entry: entries.get(node.sourceId) ?? { id: node.sourceId, title: undefined, problem: undefined, eventCount: 0, sizeBytes: 0, createdAt: node.header.createdAt, cwd: node.header.cwd, path: node.path },
     source: node.source, targetId: node.targetId, node,
   }))
   const completed = new Set<string>()
-  for (const task of work) {
+  report.items.push(...work.map(({ entry, targetId }) => ({
+    sourceSession: entry.id,
+    targetSession: targetId,
+    status: 'pending' as const,
+    expected: 0,
+    transferred: 0,
+  })))
+  publishProgress()
+  for (const [taskIndex, task] of work.entries()) {
+    if (options.signal?.aborted) {
+      const reason = options.signal.reason instanceof Error ? options.signal.reason.message : '自动迁移已取消'
+      for (let index = taskIndex; index < work.length; index++) {
+        const pending = report.items[index]!
+        if (pending.status === 'pending') {
+          pending.status = 'skipped'
+          pending.error = '插件正在卸载，未开始此会话的迁移。'
+        }
+      }
+      report.status = report.items.some(item => item.status === 'migrated') ? 'partial' : 'failed'
+      report.error = reason
+      report.finishedAt = Date.now()
+      forgetListings()
+      publishProgress()
+      return report
+    }
     const { entry, source, targetId, node } = task
     const sourceId = entry.id
-    const item: MigrationItem = {
-      sourceSession: sourceId,
-      targetSession: targetId,
-      status: 'pending',
-      expected: 0,
-      transferred: 0,
-    }
-    report.items.push(item)
+    const item = report.items[taskIndex]!
     let cloneLease: SessionWriteLease | undefined
     let sourceLease: { release(): Promise<void> } | undefined
     try {
       if (node?.childIds.some(id => !completed.has(id))) throw new MigrationError(`required subagent copy for "${sourceId}" did not complete; parent copy was not published`)
       await prepareOnce(entry.id)
-      if (options.mode === 'overwrite') sourceLease = await acquireSourceLease(source, entry)
+      if (options.mode === 'overwrite') sourceLease = await leaseSourceWhenIdle(source, entry)
       if (options.mode === 'clone') {
         cloneLease = await SessionWriteLease.acquire(target.root, targetId as SessionId)
         await assertCloneAbsent(target, targetId, catalog)
       }
       item.status = 'migrating'
+      publishProgress()
       const copy = await readSource(source, sourceId)
       if (copy === undefined) {
         item.status = 'skipped'
@@ -1078,6 +1317,10 @@ export async function runMigration(
       }
       if (copy.incomplete === true) {
         throw new MigrationError(`the source log is incomplete; left the source and target unchanged (${copy.problem ?? 'streaming stopped at a broken record'})`)
+      }
+      if (options.strictSource === true && (copy.problem !== undefined
+        || String(copy.header.id) !== sourceId || copy.header.cwd === undefined)) {
+        throw new MigrationError(`the source session is not a complete, visible DSH conversation (${sourceId})`)
       }
       item.expected = copy.events.length
       // The conversation is about to live on *this* host, so its cwd is settled
@@ -1100,6 +1343,7 @@ export async function runMigration(
       item.transferred = write.events.length
       if (options.verify) {
         item.status = 'verifying'
+        publishProgress()
         const problem = await verifyStaged(target, stagingRoot, write)
         if (problem !== undefined) {
           item.status = 'failed'
@@ -1204,6 +1448,7 @@ export async function runMigration(
       } finally {
         await cloneLease?.release()
       }
+      publishProgress()
     }
   }
 
@@ -1213,6 +1458,7 @@ export async function runMigration(
   const failed = report.items.filter((item) => item.status === 'failed').length
   const done = report.items.filter((item) => item.status === 'migrated').length
   report.status = failed === 0 ? 'completed' : done === 0 ? 'failed' : 'partial'
+  publishProgress()
   return report
 }
 
