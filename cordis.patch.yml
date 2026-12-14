@@ -16,4 +16,9 @@
       name: dsh-session-optimizer
       config:
         root: !!js dshHomePath('sessions-sqlite')
+        # Keep the official JSONL library available to the conversion console.
+        # The plugin mounts it itself because the official row above is disabled
+        # to leave the unique sessionPersistence seat for the hybrid router.
+        hybrid: true
+        jsonlRoot: !!js dshHomePath('sessions')
         storageThread: worker

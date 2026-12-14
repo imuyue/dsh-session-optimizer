@@ -7,9 +7,9 @@
 <p align="center">
   <a href="https://github.com/imuyue/dsh-session-optimizer/releases"><img src="https://img.shields.io/github/v/tag/imuyue/dsh-session-optimizer?label=release&color=2563eb" alt="release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D24.9-3c873a.svg" alt="node"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D24.22.3-3c873a.svg" alt="node"></a>
   <a href="https://github.com/imuyue/dsh-session-optimizer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/imuyue/dsh-session-optimizer/ci.yml?label=ci" alt="ci"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1-4b5563.svg" alt="dsh"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%5E0.3.0--rc.2-4b5563.svg" alt="dsh"></a>
 </p>
 
 <p align="center"><a href="README.en.md">English</a></p>
@@ -79,18 +79,23 @@ dsh-session-optimizer 把 JSONL 会话存储换成 SQLite，在 DSH Web 界面�
 
 1. 把包放到 DSH profile 能解析插件的位置（在 profile 里 `npm install`，或链接本地检出）。
 
-2. 在 `profile/cordis.patch.yml` 里加补丁，关掉官方后端：
+2. 在 `profile/cordis.patch.yml` 里加补丁，关掉官方 JSONL 行并启用本插件的
+   自动 hybrid 配置：
 
    ```yaml
-   - id: session-persistence
+   - id: session-persistence-jsonl
      disabled: true
-   - id: session-persistence-sqlite
-     module: dsh-session-optimizer
-     config:
-       root: ~/.dsh/sessions-sqlite
+   - insert:
+       - id: session-persistence-optimizer
+         name: dsh-session-optimizer
+         config:
+           root: !!js dshHomePath('sessions-sqlite')
+           hybrid: true
+           jsonlRoot: !!js dshHomePath('sessions')
    ```
 
-3. 重启 DSH。新会话写入 `root`，控制台出现在侧边栏。
+3. 重启 DSH。插件会自动同时挂载 SQLite 和原有 JSONL 会话库；新会话默认写入
+   SQLite，控制台的“对话转换”无需再手动填写目标后端。
 
 已有会话不会自动搬迁，用命令行复制：
 
@@ -125,8 +130,8 @@ python benchmarks/storage_shape_benchmark.py
 
 | 项目       | 值                          |
 | -------- | -------------------------- |
-| DSH      | `>=0.2.2-rc.1`，契约版本 4      |
-| Node.js  | `>=24.9.0`                 |
+| DSH      | `^0.3.0-rc.2`，契约版本 4      |
+| Node.js  | `>=24.22.3`                 |
 | 存储格式     | 可读 v1 与 v2，写入 v2           |
 
 ## 许可

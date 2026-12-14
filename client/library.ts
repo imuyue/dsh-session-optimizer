@@ -7,8 +7,10 @@
  * panel can see: the Shell's session list is client state, filled from
  * `session.list` through the `sessions` service. So the panel announces the
  * change, and two listeners react — the surface's own reload, and the Shell's
- * `sessions.refresh()`, which is what makes a cloned conversation appear in the
- * sidebar without a page reload.
+ * the current Client's retained projection refresh (or the legacy
+ * `sessions.refresh()` when an older host provides it). Current DSH does not
+ * expose a public full-list refresh method, so the sidebar remains owned by the
+ * official Session service.
  *
  * Kept in its own module rather than passed as a prop so that the announcement
  * does not have to thread through the panel hierarchy, and so a listener can be

@@ -69,7 +69,7 @@ declare module '@tanstack/react-virtual' {
   export function defaultRangeExtractor(range: Range): number[]
 }
 
-declare module '@deepseek-ai/dsh-client-ui-primitives' {  export const Button: any
+declare module '@deepseek-ai/dsh-client-ui-primitives/client' {  export const Button: any
   export const SegmentedTabs: any
   export const Tag: any
   export const StateDot: any

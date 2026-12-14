@@ -17,13 +17,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import * as SqliteSessionPersistence from '../src/index.ts'
 import { SessionBackendCatalog, catalogPath } from '../src/catalog.ts'
 import { databasePath, sessionDir } from '../src/format.ts'
 import { releaseStore } from '../src/store-lease.ts'
+import TestSessionDataService from './session-data-fixture.ts'
 
 interface Fixture {
   readonly base: string
@@ -56,6 +57,7 @@ async function makeFixture(): Promise<Fixture> {
 async function mount(fixture: Fixture, overrides: Record<string, unknown> = {}): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
+  await ctx.plugin(TestSessionDataService, {})
   await ctx.plugin(SqliteSessionPersistence, {
     root: fixture.sqliteRoot,
     jsonlRoot: fixture.jsonlRoot,
@@ -76,9 +78,11 @@ async function writeTurn(
   cwd = '/tmp/hybrid',
 ): Promise<void> {
   const sessions = ctx.get('sessions')
-  const session = sessions.prepare(id, { meta: { cwd, isSeeded: false } })
+  const data = await ctx.sessionData.create(id, { cwd, isSeeded: false })
+  const session = sessions.prepare(data, { mode: 'create' })
   const handle = await ctx.sessionPersistence.create(session.header, {})
-  sessions.enter(session)
+  const detach = sessions.enter(session)
+  ctx.effect(() => detach, 'test session lifetime')
   sessions.announce(session)
   session.append('turn/start', { turn: 1 })
   session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })

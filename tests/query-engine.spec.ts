@@ -13,9 +13,11 @@ import { join } from 'node:path'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import sessionPlugin from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import sessionPlugin from '@deepseek-ai/dsh-session-store'
 
 import * as plugin from '../src/index.ts'
+import TestSessionDataService from './session-data-fixture.ts'
 
 const contexts: Context[] = []
 const roots: string[] = []
@@ -42,7 +44,9 @@ async function makeRoot(): Promise<string> {
 /** Mount the way a profile does: the sessions service first, then the backend. */
 async function mount(root: string): Promise<Context> {
   const ctx = new Context()
-  ctx.plugin(sessionPlugin, {})
+  await ctx.plugin(sessionPlugin, {})
+  await ctx.plugin(TestSessionDataService, {})
+  await ctx.plugin(SessionProjectionRegistry, {})
   await ctx.plugin(plugin, {
     root,
     stateDirectory: join(root, 'state'),

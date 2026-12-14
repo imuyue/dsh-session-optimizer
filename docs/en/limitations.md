@@ -51,7 +51,7 @@ Known edges, stated plainly. None of them is a surprise on the right workload, b
 * Windows has no `flock`, so the lease is a lock file plus a liveness check; a lock left by a killed process is reclaimed once that process is gone.
 * **On Windows, while this process holds a connection — even `readOnly: true` — the database and its `-wal`/`-shm` cannot be renamed or deleted.** The system answers `EBUSY` (`EPERM` for a directory), and retrying cannot help because the handle is ours. Conversion, repair and "delete a session directory from outside" all call `releaseStore()` to drop the cached connection before touching files; going around it and calling `rm`/`rename` directly fails. This is not specific to this plugin: [SQLite itself](https://sqlite.org/forum/forumpost/0fb1970c064b4ea7?t=h) states it is never safe to rename a database file that is in use.
 * Directory and file modes (`0700`/`0600`) are enforced with POSIX semantics. On Windows they are best-effort and depend on the filesystem ACLs.
-* The plugin targets DSH `>=0.2.2-rc.1` and Node `>=24.9.0`. The database records `dsh_contract_version = 4`; a different contract is refused on open.
+* The plugin targets DSH `^0.3.0-rc.2` and Node `>=24.22.3`. The database records `dsh_contract_version = 4`; a different contract is refused on open.
 
 ## Privacy and access
 

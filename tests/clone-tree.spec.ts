@@ -24,6 +24,21 @@ it('rejects unsupported own catalog versions instead of guessing a relationship'
   expect(() => localChildIds(value)).toThrow(/unsupported/)
 })
 
+it('accepts the current named subagent catalog records', () => {
+  const value = copy('parent', undefined, [
+    ['subagent/catalog', { version: 3, childId: 'child', childCreatedAt: 1, mode: 'continuable', label: 'Child', name: 'agent-1' }],
+    ['subagent/catalog', { version: 3, childId: 'external', childCreatedAt: 1, mode: 'external', label: 'External', name: 'remote-1' }],
+  ])
+  expect(localChildIds(value)).toEqual(['child'])
+})
+
+it('rejects malformed named catalog records', () => {
+  const invalidName = copy('parent', undefined, [['subagent/catalog', { version: 3, childId: 'child', childCreatedAt: 1, mode: 'continuable', label: 'Child', name: 'Lead' }]])
+  const missingName = copy('parent', undefined, [['subagent/catalog', { version: 3, childId: 'child', childCreatedAt: 1, mode: 'continuable', label: 'Child' }]])
+  expect(() => localChildIds(invalidName)).toThrow(/unsupported/)
+  expect(() => localChildIds(missingName)).toThrow(/unsupported/)
+})
+
 it('requires the owning main conversation for a standalone subagent clone', async () => {
   const child = copy('child', 'parent')
   const read = async () => ({ source, copy: child, path: 'child' })

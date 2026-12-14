@@ -25,18 +25,26 @@
 
 ## 补丁文件
 
-`cordis.patch.yml` 关掉官方 JSONL 持久化并挂载本插件：
+`cordis.patch.yml` 关掉官方 JSONL 持久化并挂载本插件。默认补丁会自动打开
+hybrid，并把 DSH 默认的 JSONL 根目录接到 `~/.dsh/sessions`，所以启用插件后
+“对话转换”立即同时看到 JSONL 与 SQLite 两个后端：
 
 ```yaml
-- id: session-persistence
+- id: session-persistence-jsonl
   disabled: true
-- id: session-persistence-sqlite
-  module: dsh-session-optimizer
-  config:
-    root: ~/.dsh/sessions-sqlite
+- insert:
+    - id: session-persistence-optimizer
+      name: dsh-session-optimizer
+      config:
+        root: !!js dshHomePath('sessions-sqlite')
+        hybrid: true
+        jsonlRoot: !!js dshHomePath('sessions')
 ```
 
-`hybrid: false` 时插件独占整个后端。`hybrid: true` 时官方条目必须保持挂载但 `disabled: true`，因为 `HybridSessionPersistence` 占用同一个唯一席位，并且通过官方 provider 读取 JSONL 一侧。
+`hybrid: false` 时插件独占整个后端。`hybrid: true` 时官方条目必须保持
+`disabled: true`，因为 `HybridSessionPersistence` 占用同一个唯一席位，并且
+通过官方 provider 读取 JSONL 一侧。若要关闭自动混合，可在 profile patch 中把
+`hybrid` 改为 `false`，或把 `jsonlRoot` 设为空字符串。
 
 ## 控制台偏好
 

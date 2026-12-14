@@ -23,7 +23,7 @@ function mount(){
  runInNewContext(code,{module,exports:module.exports,AbortController,require(id:string){
   if(id==='react')return react
   if(id==='react/jsx-runtime')return{jsx,jsxs:jsx,Fragment:Symbol.for('fragment')}
-  if(id==='@deepseek-ai/dsh-client-ui-primitives')return{fileSizeText:(n:number)=>`${n} B`}
+  if(id==='@deepseek-ai/dsh-client-ui-primitives/client')return{fileSizeText:(n:number)=>`${n} B`}
   if(id==='./api.ts')return{fetchOverview:fetch}
   if(id==='./usage-titles.ts')return{hydrateUsageTitles:hydrate}
   throw new Error(id)

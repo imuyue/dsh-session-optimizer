@@ -8,14 +8,25 @@ export interface CloneNode {
   header: LogCopy['header']; path: string; childIds: readonly string[]; expectedParent?: string
 }
 export interface CloneTree { nodes: readonly CloneNode[]; ids: ReadonlyMap<string, string> }
+
+/** DSH 0.3 names are lower-case path segments and may not be the root name. */
+function validAgentName(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z][a-z0-9-]{0,31}$/u.test(value) && value !== 'lead'
+}
+
 /** Only a parent's own durable local catalog entries establish descendant ownership. */
 export function localChildIds(copy: LogCopy): string[] {
   const ids = new Set<string>()
   for (const event of copy.events) {
     if (String(event.type) !== 'subagent/catalog' || Number(event.seq) < copy.inheritedEventCount) continue
-    const data = event.data as unknown as { childId?: unknown; mode?: unknown; version?: unknown; childCreatedAt?: unknown; label?: unknown }
+    const data = event.data as unknown as { childId?: unknown; mode?: unknown; version?: unknown; childCreatedAt?: unknown; label?: unknown; name?: unknown }
     const mode = data?.mode
-    const versionValid = mode === 'external' ? data?.version === 2 : mode === 'unknown' ? data?.version === 1 : data?.version === 0 || data?.version === 1
+    // Version 3 is the current DSH catalog shape: local continuable and
+    // external entries carry a validated sibling name. Earlier versions remain
+    // readable so existing logs can still be migrated.
+    const versionValid = data?.version === 3
+      ? (mode === 'continuable' || mode === 'external') && validAgentName(data.name)
+      : mode === 'external' ? data?.version === 2 : mode === 'unknown' ? data?.version === 1 : data?.version === 0 || data?.version === 1
     if (!data || !versionValid || !['one-shot', 'continuable', 'unknown', 'external'].includes(String(mode)) || typeof data.childId !== 'string' || !data.childId || data.childId.length > 256
       || typeof data.childCreatedAt !== 'number' || !Number.isSafeInteger(data.childCreatedAt) || data.childCreatedAt < 0
       || (data.label !== undefined && typeof data.label !== 'string') || (mode === 'continuable' && typeof data.label !== 'string')) throw new Error('the parent contains an unsupported subagent catalog record')

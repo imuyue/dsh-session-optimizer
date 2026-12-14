@@ -12,13 +12,14 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as SqliteSessionPersistence from '../src/index.ts'
 import { databasePath, encodeSegment, projectKey } from '../src/format.ts'
 import { DEFAULT_WRITE_BATCH_MAX_DELAY_MS } from '../src/storage.ts'
 import { runPersistenceContract } from './vendor/contract.ts'
 import { runLiveWritePathContract } from './vendor/live-write-contract.ts'
+import TestSessionDataService from './session-data-fixture.ts'
 
 const roots: string[] = []
 const contexts: Context[] = []
@@ -42,6 +43,7 @@ async function mount(root: string, storageThread: StorageThread): Promise<Contex
 async function mountLive(root: string, storageThread: StorageThread): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
+  await ctx.plugin(TestSessionDataService, {})
   await ctx.plugin(SqliteSessionPersistence, { root, storageThread })
   contexts.push(ctx)
   return ctx

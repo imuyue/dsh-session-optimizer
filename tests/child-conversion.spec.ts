@@ -19,7 +19,7 @@ for (const kind of ['jsonl', 'sqlite'] as const) for (const mode of ['overwrite'
   try {
     for (const id of ['parent', 'child']) {
       const header = { version: 4, id: id as SessionId, cwd, createdAt: 1700000000000, isSeeded: false, delegationDepth: id === 'parent' ? 0 : 1, ...(id === 'child' ? { origin: 'subagent', parentSession: 'parent' } : {}) } as SessionHeader
-      const relation = id === 'parent' ? { type: 'subagent/catalog', data: { version: 0, childId: 'child', childCreatedAt: 1700000000000, mode: 'continuable', label: 'Child' } } : { type: 'subagent/descriptor', data: { version: 3, mode: 'continuable', provider: 'local', label: 'Child' } }
+      const relation = id === 'parent' ? { type: 'subagent/catalog', data: { version: 3, childId: 'child', childCreatedAt: 1700000000000, mode: 'continuable', label: 'Child', name: 'child' } } : { type: 'subagent/descriptor', data: { version: 3, mode: 'continuable', provider: 'local', label: 'Child' } }
       const copy = { header, inheritedEventCount: 0, events: [{ type: 'session/title', seq: 0, time: 1700000000000, data: { title: id, messageSeqs: [], source: { kind: 'user' } } }, { type: 'turn/start', seq: 1, time: 1700000000001, data: { turn: 1 } }, { type: 'turn/end', seq: 2, time: 1700000000002, data: { turn: 1, reason: { kind: 'completed' } } }, { ...relation, seq: 3, time: 1700000000003 }] } as unknown as LogCopy
       if (kind === 'sqlite') await writeSqliteSession(databasePath(sqliteRoot, cwd, header.id), copy)
       else { const handle = await jsonl.persistence.create(header); try { await handle.append([...copy.events]); await handle.flush() } finally { await handle.close() } }

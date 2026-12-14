@@ -9,7 +9,7 @@
  * @module dsh-session-optimizer/client/ConsoleIcon
  */
 
-import { IconDatabaseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconDatabaseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 
 /**
  * Render the database glyph at the size the sidebar asks for. The sidebar owns

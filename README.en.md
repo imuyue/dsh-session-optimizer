@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/imuyue/dsh-session-optimizer/releases"><img src="https://img.shields.io/github/v/tag/imuyue/dsh-session-optimizer?label=release&color=2563eb" alt="release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D24.9-3c873a.svg" alt="node"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D24.22.3-3c873a.svg" alt="node"></a>
   <a href="https://github.com/imuyue/dsh-session-optimizer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/imuyue/dsh-session-optimizer/ci.yml?label=ci" alt="ci"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1-4b5563.svg" alt="dsh"></a>
 </p>
@@ -78,18 +78,24 @@ dsh-session-optimizer replaces the JSONL session store with a SQLite one, adds a
 ## Install
 
 1. Put the package where your DSH profile resolves plugins (an `npm install` into the profile, or a linked checkout).
-2. Add the patches to `profile/cordis.patch.yml`, disabling the official backend:
+2. Add the patches to `profile/cordis.patch.yml`, disabling the official JSONL row
+   and enabling the plugin's automatic hybrid setup:
 
    ```yaml
-   - id: session-persistence
+   - id: session-persistence-jsonl
      disabled: true
-   - id: session-persistence-sqlite
-     module: dsh-session-optimizer
-     config:
-       root: ~/.dsh/sessions-sqlite
+   - insert:
+       - id: session-persistence-optimizer
+         name: dsh-session-optimizer
+         config:
+           root: !!js dshHomePath('sessions-sqlite')
+           hybrid: true
+           jsonlRoot: !!js dshHomePath('sessions')
    ```
 
-3. Restart DSH. New conversations are written to `root`; the console appears in the sidebar.
+3. Restart DSH. The plugin automatically mounts SQLite alongside the existing JSONL
+   library; new conversations go to SQLite by default, and the console's conversion
+   tab has a target backend without extra manual configuration.
 
 Existing conversations are not moved automatically. Copy them with the command line:
 
@@ -124,8 +130,8 @@ python benchmarks/storage_shape_benchmark.py
 
 | item    | value                                     |
 | ------- | ----------------------------------------- |
-| DSH     | `>=0.2.2-rc.1`, contract version 4        |
-| Node.js | `>=24.9.0`                                |
+| DSH     | `^0.3.0-rc.2`, contract version 4        |
+| Node.js | `>=24.22.3`                               |
 | formats | reads store layout v1 and v2, writes v2   |
 
 ## License
