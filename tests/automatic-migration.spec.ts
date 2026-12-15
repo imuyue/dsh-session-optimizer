@@ -44,19 +44,20 @@ async function fixture() {
   return { base, jsonlRoot, sqliteRoot, jsonl, ctx, catalog, host }
 }
 
-function header(id: string, cwd: string | undefined, origin?: SessionOrigin): SessionHeader {
+function header(id: string, cwd: string | undefined, origin?: SessionOrigin, parentSession?: string): SessionHeader {
   return {
     version: 4,
     id: SessionId(id),
     createdAt: 1_700_000_000_000,
     ...(cwd === undefined ? {} : { cwd }),
     ...(origin === undefined ? {} : { origin }),
+    ...(parentSession === undefined ? {} : { parentSession: SessionId(parentSession) }),
     isSeeded: false,
     delegationDepth: 0,
   }
 }
-async function seed(persistence: SessionPersistence, id: string, cwd: string | undefined, origin?: SessionOrigin): Promise<void> {
-  const handle = await persistence.create(header(id, cwd, origin), {})
+async function seed(persistence: SessionPersistence, id: string, cwd: string | undefined, origin?: SessionOrigin, parentSession?: string): Promise<void> {
+  const handle = await persistence.create(header(id, cwd, origin, parentSession), {})
   try {
     const events = [
       { type: 'turn/start', seq: 0, time: 1_700_000_000_001, data: { turn: 1 } },
@@ -81,8 +82,10 @@ it('migrates the DSH visible catalog and recoverable archives, not the rest of a
   await seed(f.jsonl.persistence, 'archived-session', undefined)
   archivedIds.add('archived-session')
   await seed(f.jsonl.persistence, 'missing-cwd', undefined)
-  await seed(f.jsonl.persistence, 'subagent-session', f.base, 'subagent')
-  visibleIds.add('subagent-session') // Header origin remains authoritative.
+  // A child of a valid main session follows its parent even though it is not a
+  // sidebar root. A child whose parent is not in DSH's identity set is a wild log.
+  await seed(f.jsonl.persistence, 'child-of-active', f.base, 'subagent', 'active-01')
+  await seed(f.jsonl.persistence, 'subagent-session', f.base, 'subagent', 'missing-main')
   await mkdir(join(f.jsonlRoot, 'project', 'orphan-directory'), { recursive: true })
   await writeFile(join(f.jsonlRoot, 'project', 'orphan-directory', 'notes.txt'), 'not a DSH session')
 
@@ -108,11 +111,11 @@ it('migrates the DSH visible catalog and recoverable archives, not the rest of a
 
   expect(job.status).toBe('completed')
   expect(job.automatic).toBe(true)
-  expect(job.progress).toMatchObject({ phase: 'converting', completed: 30, total: 30 })
-  expect(job.scanSkipped).toBe(781)
-  expect(job.report?.items.map(item => item.sourceSession).sort()).toEqual([...activeIds, 'archived-session'].sort())
-  expect(job.report?.items.filter(item => item.status === 'migrated')).toHaveLength(30)
-  for (const id of [...activeIds, 'archived-session']) {
+  expect(job.progress).toMatchObject({ phase: 'converting', completed: 31, total: 31 })
+  expect(job.scanSkipped).toBe(780)
+  expect(job.report?.items.map(item => item.sourceSession).sort()).toEqual([...activeIds, 'archived-session', 'child-of-active'].sort())
+  expect(job.report?.items.filter(item => item.status === 'migrated')).toHaveLength(31)
+  for (const id of [...activeIds, 'archived-session', 'child-of-active']) {
     expect(await f.ctx.sessionPersistence.stat(SessionId(id))).toBeDefined()
     expect(await f.jsonl.persistence.stat(SessionId(id))).toBeUndefined()
   }

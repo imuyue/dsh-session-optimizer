@@ -508,8 +508,20 @@ export function startAutomaticMigration(host: MigrationHost, signal?: AbortSigna
     const listed = await persistence.list(signal === undefined ? undefined : { signal })
     const physicalSessions = listed.filter(snapshot => snapshot.location?.kind === 'jsonl'
       && typeof snapshot.location.path === 'string')
-    const materialized = physicalSessions.filter(snapshot => allowedSessionIds.has(String(snapshot.header.id))
-      && snapshot.header.origin !== 'subagent')
+    const physicalById = new Map(physicalSessions.map(snapshot => [String(snapshot.header.id), snapshot]))
+    const followsDshSession = (id: string, visiting = new Set<string>()): boolean => {
+      if (allowedSessionIds.has(id)) return true
+      if (visiting.has(id)) return false
+      const snapshot = physicalById.get(id)
+      if (snapshot?.header.origin !== 'subagent' || snapshot.header.parentSession === undefined) return false
+      const next = new Set(visiting)
+      next.add(id)
+      return followsDshSession(String(snapshot.header.parentSession), next)
+    }
+    // A child is eligible when its own parent chain reaches a DSH root. This
+    // keeps the complete local subagent tree while excluding detached wild
+    // children whose parent is not an owned DSH session.
+    const materialized = physicalSessions.filter(snapshot => followsDshSession(String(snapshot.header.id)))
     job.progress = { phase: 'scanning', completed: 0, total: materialized.length }
     publish()
 
@@ -532,7 +544,7 @@ export function startAutomaticMigration(host: MigrationHost, signal?: AbortSigna
           }
           const copy = await readJsonlSession(source.root, id)
           if (copy === undefined || copy.problem !== undefined || copy.incomplete === true
-            || String(copy.header.id) !== id || copy.header.origin === 'subagent') {
+            || String(copy.header.id) !== id) {
             skipped++
             continue
           }
@@ -1253,7 +1265,7 @@ export async function runMigration(
         const copy = await readSource(backend, id)
         if (copy === undefined) continue
         if (options.strictSource === true && (copy.problem !== undefined || copy.incomplete === true
-          || String(copy.header.id) !== id || copy.header.origin === 'subagent')) {
+          || String(copy.header.id) !== id)) {
           throw new MigrationError(`the source session is not a complete, recognized DSH conversation (${id})`)
         }
         let path = explicit ? entries.get(id)?.path : undefined
@@ -1329,7 +1341,7 @@ export async function runMigration(
         throw new MigrationError(`the source log is incomplete; left the source and target unchanged (${copy.problem ?? 'streaming stopped at a broken record'})`)
       }
       if (options.strictSource === true && (copy.problem !== undefined
-        || String(copy.header.id) !== sourceId || copy.header.origin === 'subagent')) {
+        || String(copy.header.id) !== sourceId)) {
         throw new MigrationError(`the source session is not a complete, recognized DSH conversation (${sourceId})`)
       }
       item.expected = copy.events.length
