@@ -9,7 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D24.22.3-3c873a.svg" alt="node"></a>
   <a href="https://github.com/imuyue/dsh-session-optimizer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/imuyue/dsh-session-optimizer/ci.yml?label=ci" alt="ci"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1-4b5563.svg" alt="dsh"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%5E0.3.0--rc.2-4b5563.svg" alt="dsh"></a>
 </p>
 
 <p align="center"><a href="README.md">简体中文</a></p>
@@ -98,9 +98,9 @@ dsh-session-optimizer replaces the JSONL session store with a SQLite one, adds a
    Session catalog plus recoverable archived IDs to select existing conversations,
    then validates and migrates them in overwrite mode while preserving their ids.
    A running conversation waits for a safe idle point, the original JSONL log is
-   retained under `.replaced/`. After identification, wild conversations that DSH
-   does not recognize are deleted automatically; archived conversations and their
-   subagent children are kept.
+   retained under `.replaced/`. Wild conversations outside the current selection
+   are skipped and left untouched; automatic migration never deletes provider-held
+   histories. Archived conversations and their subagent children are kept.
 
 The console's Conversion tab shows scan, wait and migration progress. The CLI remains
 available for manually managing other roots:

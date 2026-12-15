@@ -5,8 +5,8 @@ name: ci
 # disagree: a Windows-only failure is invisible on `ubuntu-latest`, which is how
 # a release once shipped with a red suite.
 #
-# Two Node lines on purpose as well. `engines` allows anything from 24.9, and the
-# two ends of that range behave differently: 26 dropped
+# Two Node lines on purpose as well. `engines` requires Node >=24.22.3, and the
+# two ends of the supported range behave differently: 26 dropped
 # `--experimental-transform-types` (which the storage worker used to pass) and
 # changed `node:sqlite` into raising `RangeError` on a `last_insert_rowid` above
 # 2^53 (which a delete against a contentless FTS5 index produces). Both were

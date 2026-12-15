@@ -9,7 +9,7 @@
 
 | 工具 | 版本 |
 | --- | --- |
-| Node.js | >= 24.9.0 |
+| Node.js | >= 24.22.3 |
 | npm | 任意较新版本 |
 | DSH | `0.3.0-rc.2`（peer，`0.3.0-rc.2`）|
 | Python | 3.x，仅在画基准图时需要（`zstandard`、`matplotlib`）|

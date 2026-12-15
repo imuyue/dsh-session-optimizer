@@ -154,10 +154,6 @@ export interface MigrationJob {
   }
   /** Conversations discovered during scanning but intentionally not migrated. */
   scanSkipped?: number
-  /** Wild JSONL sessions removed after scanning completed. */
-  scanDeleted?: number
-  /** Wild JSONL sessions that could not be removed. */
-  scanDeleteFailed?: number
 }
 
 /** The migration list response. `available` is false on a single-backend profile. */

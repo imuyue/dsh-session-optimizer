@@ -95,8 +95,6 @@ export interface Text {
     readonly phaseWaiting: string
     readonly scanningIndeterminate: string
     readonly scanSkipped: (count: number) => string
-    readonly scanDeleted: (count: number) => string
-    readonly scanDeleteFailed: (count: number) => string
     readonly progressLabel: string
     readonly directionLabel: string
     readonly rescan: string
@@ -299,8 +297,6 @@ const ZH: Text = {
     phaseWaiting: '等待任务继续',
     scanningIndeterminate: '正在发现当前有效会话，扫描总数尚未确定。',
     scanSkipped: (count) => `扫描时跳过 ${String(count)} 个会话`,
-    scanDeleted: (count) => `已自动删除 ${String(count)} 个野会话`,
-    scanDeleteFailed: (count) => `${String(count)} 个野会话删除失败`,
     progressLabel: '自动迁移进度',
     directionLabel: '转换方向',
     rescan: '重新扫描',
@@ -501,8 +497,6 @@ const EN: Text = {
     phaseWaiting: 'Waiting to continue',
     scanningIndeterminate: 'Discovering active conversations; the total is not known yet.',
     scanSkipped: (count) => `Skipped ${String(count)} conversations during scanning`,
-    scanDeleted: (count) => `Removed ${String(count)} wild conversations automatically`,
-    scanDeleteFailed: (count) => `Failed to remove ${String(count)} wild conversations`,
     progressLabel: 'Automatic migration progress',
     directionLabel: 'Direction',
     rescan: 'Rescan',

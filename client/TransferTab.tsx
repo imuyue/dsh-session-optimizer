@@ -102,12 +102,6 @@ function JobCard({ job, text, locale, onClear, clearing, canClear }: { job: Migr
         {job.scanSkipped === undefined || job.scanSkipped === 0
           ? null
           : <div className="dshsql-small">{text.transfer.scanSkipped(job.scanSkipped)}</div>}
-        {job.scanDeleted === undefined || job.scanDeleted === 0
-          ? null
-          : <div className="dshsql-small">{text.transfer.scanDeleted(job.scanDeleted)}</div>}
-        {job.scanDeleteFailed === undefined || job.scanDeleteFailed === 0
-          ? null
-          : <div className="dshsql-error dshsql-small">{text.transfer.scanDeleteFailed(job.scanDeleteFailed)}</div>}
         {failedCount === 0 ? null : <div className="dshsql-error dshsql-small">{text.transfer.failedCount(failedCount)}</div>}
         {job.error === undefined ? null : <div className="dshsql-error dshsql-small">{job.error}</div>}
         {problems.length === 0 ? null : (

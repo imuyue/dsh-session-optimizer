@@ -39,7 +39,7 @@ Every route except `/migrate` opens databases with `new DatabaseSync(path, { rea
 | view | content |
 | --- | --- |
 | Overview | status line, four counters, per-store space table, effective pragmas behind a details block |
-| Conversion | automatic scan state, removed wild-conversation count, scan/conversion progress, waiting-for-idle notice, failed items and conversion history |
+| Conversion | automatic scan state, skipped count, scan/conversion progress, waiting-for-idle notice, failed items and conversion history |
 | Latency | window summary, p50/p95/max line chart, six-row statistics table; an empty registry renders "not sampled" |
 | Settings | storage cards (SQLite marked as default), long-conversation stability fixes, language, version and build info, repository link, support and licence |
 | Diagnostics | the ring buffer above |
@@ -47,7 +47,7 @@ Every route except `/migrate` opens databases with `new DatabaseSync(path, { rea
 ## Conversion semantics
 
 * On activation, the plugin uses the DSH Session Controller list plus the Workspace Registry's global archive IDs as the identity set, then intersects it with materialized logs returned by the official JSONL provider. Directory names, orphan files and unreadable logs are excluded; valid subagent sessions follow their `parentSession` chain, and archived subagents remain recoverable candidates. Archived recoverable Sessions remain candidates even when hidden or missing `cwd`.
-* After the scan completes, wild JSONL sessions held by the provider but outside the DSH identity set and valid subagent trees are deleted. Each removal first confirms the session id and header identity again. Nothing is auto-deleted when DSH reports no valid or archived identities, protecting against a misconfigured root.
+* Automatic scanning never deletes provider-held sessions. Wild sessions outside the identity set and valid subagent trees (including cold sessions hidden for missing `cwd`), invalid logs and sessions without durable artifacts are counted as skipped and left untouched. An identity set with no overlap against the target root also leaves every file in place instead of emptying the library. Archived recoverable sessions remain candidates even when hidden or missing `cwd`.
 * Automatic conversion always uses overwrite mode and keeps `session_id`. It stages and verifies the SQLite copy, then moves the original JSONL log to `<jsonlRoot>.replaced/<migrationId>/` so it remains recoverable.
 * A running conversation waits for the official lifecycle to reach a safe point before the write handle is released; the UI reports the wait instead of interrupting the work.
 * A session already routed to a valid SQLite copy is not overwritten by a stale JSONL duplicate.

@@ -72,7 +72,7 @@ async function settled(job: ReturnType<typeof startAutomaticMigration>): Promise
   await vi.waitFor(() => expect(job.status).not.toBe('running'), { timeout: 10_000 })
 }
 
-it('migrates valid roots and subagent trees, then deletes wild sessions', async () => {
+it('migrates valid roots and subagent trees, then preserves wild sessions', async () => {
   const f = await fixture()
   const activeIds = Array.from({ length: 29 }, (_, i) => `active-${String(i + 1).padStart(2, '0')}`)
   for (const id of activeIds) {
@@ -117,8 +117,6 @@ it('migrates valid roots and subagent trees, then deletes wild sessions', async 
   expect(job.automatic).toBe(true)
   expect(job.progress).toMatchObject({ phase: 'converting', completed: 32, total: 32 })
   expect(job.scanSkipped).toBe(779)
-  expect(job.scanDeleted).toBe(2)
-  expect(job.scanDeleteFailed).toBe(0)
   expect(job.report?.items.map(item => item.sourceSession).sort()).toEqual([...activeIds, 'archived-session', 'child-of-active', 'grandchild-of-active'].sort())
   expect(job.report?.items.filter(item => item.status === 'migrated')).toHaveLength(32)
   for (const id of [...activeIds, 'archived-session', 'child-of-active', 'grandchild-of-active']) {
@@ -127,16 +125,20 @@ it('migrates valid roots and subagent trees, then deletes wild sessions', async 
   }
   expect(await f.ctx.sessionPersistence.stat(SessionId('wild-no-cwd'))).toBeUndefined()
   expect(await f.ctx.sessionPersistence.stat(SessionId('wild-subagent'))).toBeUndefined()
+  // Wild means outside this profile's migration selection, not disposable:
+  // the provider still holds both histories and their bytes stay on disk.
+  expect(await f.jsonl.persistence.stat(SessionId('wild-no-cwd'))).toBeDefined()
+  expect(await f.jsonl.persistence.stat(SessionId('wild-subagent'))).toBeDefined()
   for (const artifact of wildArtifacts) {
-    expect(existsSync(artifact!.path)).toBe(false)
-    expect(existsSync(dirname(artifact!.path))).toBe(false)
+    expect(existsSync(artifact!.path)).toBe(true)
+    expect(existsSync(dirname(artifact!.path))).toBe(true)
   }
   expect(await f.ctx.sessionPersistence.stat(SessionId('orphan-directory'))).toBeUndefined()
   expect(existsSync(join(f.jsonlRoot, 'project', 'orphan-directory', 'notes.txt'))).toBe(true)
   expect(existsSync(join(`${f.jsonlRoot}.replaced`, job.id))).toBe(true)
 })
 
-it('keeps an effective SQLite copy, removes wild sessions, and returns the same running job', async () => {
+it('keeps an effective SQLite copy and wild sessions, and returns the same running job', async () => {
   const f = await fixture()
   await seed(f.jsonl.persistence, 'already-sqlite', f.base)
   visibleIds.add('already-sqlite')
@@ -153,12 +155,11 @@ it('keeps an effective SQLite copy, removes wild sessions, and returns the same 
   expect(first.status).toBe('completed')
   expect(first.report?.items).toEqual([])
   expect(first.scanSkipped).toBe(2)
-  expect(first.scanDeleted).toBe(1)
-  expect(first.scanDeleteFailed).toBe(0)
   expect((await f.ctx.sessionPersistence.stat(SessionId('already-sqlite')))?.header.id).toBe('already-sqlite')
   expect(await f.jsonl.persistence.stat(SessionId('already-sqlite'))).toBeDefined()
-  expect(await f.jsonl.persistence.stat(SessionId('wild-next-to-effective'))).toBeUndefined()
-  expect(await findJsonlArtifact(f.jsonlRoot, 'wild-next-to-effective')).toBeUndefined()
+  expect(await f.jsonl.persistence.stat(SessionId('wild-next-to-effective'))).toBeDefined()
+  expect(await findJsonlArtifact(f.jsonlRoot, 'wild-next-to-effective')).toBeDefined()
+  expect(await f.ctx.sessionPersistence.stat(SessionId('wild-next-to-effective'))).toBeUndefined()
 })
 
 it('keeps children of valid SQLite parents and archived subagents', async () => {
@@ -175,8 +176,6 @@ it('keeps children of valid SQLite parents and archived subagents', async () => 
   await settled(job)
 
   expect(job.status).toBe('completed')
-  expect(job.scanDeleted).toBe(0)
-  expect(job.scanDeleteFailed).toBe(0)
   expect(job.report?.items.map(item => item.sourceSession).sort()).toEqual(['archived-subagent', 'child-of-sqlite-parent'])
   for (const id of ['archived-subagent', 'child-of-sqlite-parent']) {
     expect(await f.ctx.sessionPersistence.stat(SessionId(id))).toBeDefined()
@@ -184,7 +183,7 @@ it('keeps children of valid SQLite parents and archived subagents', async () => 
   }
 })
 
-it('does not delete wild sessions when DSH reports no valid identities', async () => {
+it('preserves provider sessions when DSH reports no valid identities', async () => {
   const f = await fixture()
   await seed(f.jsonl.persistence, 'unowned-session', f.base)
 
@@ -194,9 +193,26 @@ it('does not delete wild sessions when DSH reports no valid identities', async (
   expect(job.status).toBe('completed')
   expect(job.report?.items).toEqual([])
   expect(job.scanSkipped).toBe(1)
-  expect(job.scanDeleted).toBe(0)
   expect(await f.jsonl.persistence.stat(SessionId('unowned-session'))).toBeDefined()
   expect(await findJsonlArtifact(f.jsonlRoot, 'unowned-session')).toBeDefined()
+})
+
+it('preserves provider sessions when the identity set belongs to a different root', async () => {
+  const f = await fixture()
+  await seed(f.jsonl.persistence, 'other-profile-session', f.base)
+  // A normal profile has at least one visible identity, but none of its ids
+  // exist in this JSONL root. A size-only guard would treat every log as wild.
+  visibleIds.add('visible-in-another-root')
+
+  const job = startAutomaticMigration(f.host)
+  await settled(job)
+
+  expect(job.status).toBe('completed')
+  expect(job.report?.items).toEqual([])
+  expect(job.scanSkipped).toBe(1)
+  expect(await f.jsonl.persistence.stat(SessionId('other-profile-session'))).toBeDefined()
+  expect(await findJsonlArtifact(f.jsonlRoot, 'other-profile-session')).toBeDefined()
+  expect(await f.ctx.sessionPersistence.stat(SessionId('other-profile-session'))).toBeUndefined()
 })
 
 it('waits for the owning session to become idle before replacing the source', async () => {

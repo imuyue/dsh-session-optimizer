@@ -64,7 +64,6 @@ import {
   mountJsonl,
   publishDatabase,
   publishNewDatabase,
-  readJsonlParent,
   readJsonlSession,
   readSqliteCopy,
   readSqliteHeader,
@@ -199,10 +198,6 @@ export interface MigrationJob {
   automatic?: boolean
   progress?: { phase: 'scanning' | 'converting'; completed: number; total?: number; failed?: number }
   scanSkipped?: number
-  /** Wild JSONL sessions removed after scanning completed. */
-  scanDeleted?: number
-  /** Wild JSONL sessions that could not be removed. */
-  scanDeleteFailed?: number
 }
 
 /**
@@ -458,8 +453,6 @@ export function startAutomaticMigration(host: MigrationHost, signal?: AbortSigna
     startedAt,
     automatic: true,
     progress: { phase: 'scanning', completed: 0 },
-    scanDeleted: 0,
-    scanDeleteFailed: 0,
     report: {
       migrationId: jobId,
       mode: 'overwrite', sourceBackend: 'jsonl', targetBackend: 'sqlite',
@@ -590,18 +583,11 @@ export function startAutomaticMigration(host: MigrationHost, signal?: AbortSigna
     await Promise.all([scanWorker(), scanWorker(), scanWorker()])
     signal?.throwIfAborted()
 
-    // Only delete after the complete identity scan succeeded. An empty DSH
-    // identity set may mean a misconfigured JSONL root, so never wipe a library
-    // based on it; valid roots and subagent descendants are never in this list.
-    if (allowedSessionIds.size > 0) {
-      for (const snapshot of wildSessions) {
-        signal?.throwIfAborted()
-        const result = await removeWildJsonlSession(source.root, String(snapshot.header.id))
-        if (result === 'removed') job.scanDeleted = (job.scanDeleted ?? 0) + 1
-        else if (result === 'failed') job.scanDeleteFailed = (job.scanDeleteFailed ?? 0) + 1
-        publish()
-      }
-    }
+    // Wild sessions are reported through scanSkipped only. The visible/archived
+    // identity list can legitimately omit provider-valid histories (for example
+    // cold sessions without cwd), and a misconfigured root has no overlap with
+    // this profile. Automatic activation must leave those files untouched;
+    // removing them would be irreversible and needs an explicit operator action.
 
     const ids = [...selected]
     job.notice = skipped > 0 ? `${skipped} 个无效、未持久化或已在 SQLite 中生效的会话未转换。` : undefined
@@ -1617,32 +1603,4 @@ export async function pruneSource(
   const ownsDirectory = existsSync(holder) && basename(holder) === encodeSegment(id as SessionId)
   await rm(ownsDirectory ? holder : artifact.path, { recursive: true, force: true })
   return 'removed'
-}
-
-/**
- * Remove one provider-listed JSONL session that DSH does not own.
- *
- * Resolve the artifact from its session id and re-check the header identity
- * before removing it, so stale snapshots or reused paths cannot delete a
- * different session. Missing files are already clean; removal failures are
- * reported to the caller instead of aborting valid migrations.
- */
-async function removeWildJsonlSession(root: string, id: string): Promise<'removed' | 'absent' | 'failed'> {
-  if (id === '') return 'absent'
-  const artifact = await findJsonlArtifact(root, id).catch(() => undefined)
-  if (artifact === undefined) return 'absent'
-  try {
-    await readJsonlParent(artifact.path, id)
-  } catch {
-    return 'failed'
-  }
-  const holder = dirname(artifact.path)
-  const encoded = encodeSegment(id as SessionId)
-  const ownsDirectory = basename(holder) === encoded && basename(artifact.path) !== encoded
-  try {
-    await rm(ownsDirectory ? holder : artifact.path, { recursive: true, force: true })
-    return 'removed'
-  } catch {
-    return 'failed'
-  }
 }
