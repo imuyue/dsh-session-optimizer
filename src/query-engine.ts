@@ -71,7 +71,14 @@ async function importQueryModule(): Promise<QueryModule> {
 interface HostSurface {
   readonly ctx: { readonly sessionPersistence?: unknown }
   listSessions(signal?: AbortSignal): Promise<SessionRecord[]>
-  readSession(sessionId: SessionId): Promise<{ header: SessionRecord['header']; events: readonly unknown[] }>
+  readSession(sessionId: SessionId): Promise<{ session?: SessionRecord['header']; header?: SessionRecord['header']; events: readonly unknown[] }>
+}
+
+/** The 0.2.x query contract called this field `header`; rc.2 calls it `session`. */
+function headerOf(snapshot: { readonly session?: SessionRecord['header']; readonly header?: SessionRecord['header'] }): SessionRecord['header'] {
+  const header = snapshot.session ?? snapshot.header
+  if (header === undefined) throw new Error('session-query readSession returned no session header')
+  return header
 }
 
 /** What this engine needs from the backend that owns the stores. */
@@ -157,7 +164,7 @@ export async function queryEnginePlugin(): Promise<unknown> {
   const Base = api.default as unknown as new (...args: never[]) => object
 
   class SqliteSessionQueryEngine extends Base {
-    static inject = ['sessions']
+    static inject = ['sessions', 'sessionProjections']
 
     /**
      * This engine as the base class declared it.
@@ -251,8 +258,9 @@ export async function queryEnginePlugin(): Promise<unknown> {
       const filters = api.materializeSessionEventResultFilters(request.filters ?? [])
       const match = matchQueryFor(query)
       const snapshot = await this.host().readSession(sessionId)
+      const session = headerOf(snapshot)
       exec?.signal?.throwIfAborted()
-      if (match === undefined) return { session: snapshot.header, items: [] }
+      if (match === undefined) return { session, items: [] }
 
       const documents = api.buildSessionEventSearchDocuments(sessionId, snapshot.events)
       const accepted = api.filterSessionEventDocuments(documents, filters)
@@ -301,8 +309,8 @@ export async function queryEnginePlugin(): Promise<unknown> {
         snippet: snippetOf(item.document.text, terms),
       }))
       return result.nextCursor === undefined
-        ? { session: snapshot.header, items }
-        : { session: snapshot.header, items, nextCursor: result.nextCursor }
+        ? { session, items }
+        : { session, items, nextCursor: result.nextCursor }
     }
   }
 

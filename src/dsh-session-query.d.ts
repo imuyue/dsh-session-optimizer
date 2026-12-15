@@ -29,7 +29,7 @@ declare module '@deepseek-ai/dsh-session-query' {
     abstract searchSessions(request: any, exec?: any): Promise<any>
     abstract searchEvents(request: any, exec?: any): Promise<any>
     listSessions(signal?: AbortSignal): Promise<any[]>
-    readSession(sessionId: any): Promise<{ header: any; events: any[] }>
+    readSession(sessionId: any): Promise<{ session?: any; header?: any; inheritedEventCount?: any; events: any[] }>
   }
 
   export default SessionQueryEngine

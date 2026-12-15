@@ -143,6 +143,17 @@ export interface MigrationJob {
   report?: MigrationReport
   error?: string
   notice?: string
+  /** Host-started migration that runs automatically after plugin activation. */
+  automatic?: boolean
+  /** Live scan/conversion counters. The total is unknown until scanning completes. */
+  progress?: {
+    phase: 'scanning' | 'converting'
+    completed: number
+    total?: number
+    failed?: number
+  }
+  /** Conversations discovered during scanning but intentionally not migrated. */
+  scanSkipped?: number
 }
 
 /** The migration list response. `available` is false on a single-backend profile. */

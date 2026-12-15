@@ -25,15 +25,31 @@ The plugin is configured through its Cordis entry in `profile/cordis.patch.yml`.
 
 ## Patch file
 
-`cordis.patch.yml` disables the official JSONL persistence and mounts this one:
+`cordis.patch.yml` disables the official JSONL persistence and mounts this one. The
+default patch enables hybrid mode and points at DSH's default `~/.dsh/sessions`
+root. When enabled, the plugin takes the DSH Session Controller list plus the
+Workspace Registry's global archive IDs as its identity set, then intersects that
+set with logs actually held by the JSONL provider and strictly reads each source.
+This excludes orphan files without discarding hidden but recoverable archived
+Sessions, including headers without a `cwd`. Live conversations wait for a safe
+release before overwrite migration to SQLite. The old JSONL log is moved to
+`<jsonlRoot>.replaced/<migrationId>/`; it is not deleted. Wild sessions, unusual
+files and invalid logs outside the migration selection are counted as skipped and
+left untouched. Automatic scanning never deletes any provider-held session, even
+when it is absent from the visible list or archive set. A root with no overlap
+with the current identity set is also left untouched, protecting against a
+misconfigured root. Archived sessions remain eligible even without `cwd`.
 
 ```yaml
-- id: session-persistence
+- id: session-persistence-jsonl
   disabled: true
-- id: session-persistence-sqlite
-  module: dsh-session-optimizer
-  config:
-    root: ~/.dsh/sessions-sqlite
+- insert:
+    - id: session-persistence-optimizer
+      name: dsh-session-optimizer
+      config:
+        root: !!js dshHomePath('sessions-sqlite')
+        hybrid: true
+        jsonlRoot: !!js dshHomePath('sessions')
 ```
 
 While `hybrid: false` the plugin owns the whole backend. With `hybrid: true` the official entry must stay mounted but disabled, because `HybridSessionPersistence` occupies the same single service slot and reads the JSONL side through the official provider.

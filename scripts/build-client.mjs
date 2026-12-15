@@ -38,7 +38,7 @@ const EXTERNAL = [
   '@deepseek-ai/dsh-api-workspace-controller',
   '@deepseek-ai/dsh-client-store',
   '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-primitives/client',
 ]
 
 await build({

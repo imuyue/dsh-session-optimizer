@@ -111,13 +111,33 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => {
     let active = true, announced = false
     const controller = new AbortController()
+    const refreshAfterMigration = async (sessions: SessionsService, report: MigrationReport): Promise<void> => {
+      // DSH 0.3.x removed the old full-list refresh method. Keep the optional
+      // call for 0.2.x clients, and otherwise refresh only retained projections
+      // whose durable source changed; no public rc2 API replaces a full list
+      // refresh, so do not call an undocumented method.
+      if (typeof sessions.refresh === 'function') {
+        await sessions.refresh()
+        return
+      }
+      const ids = new Set(report.items
+        .filter(item => item.status === 'migrated')
+        .flatMap(item => [item.sourceSession, item.targetSession]))
+      await Promise.all([...ids].map(id => sessions.refreshProjections?.(id)))
+    }
     const reconcile = (report?: MigrationReport) => {
       if (!active || !report) return
       const sessions = ctx.get('sessions') as SessionsService | undefined
-      if (sessions) void sessions.refresh().then(() => {
-        if (active && !controller.signal.aborted) return refreshMigratedTitles(sessions, report, controller.signal, () => active)
-      })
-        .catch(error => { if (active) console.warn('[session-optimizer] converted conversation titles:', error) })
+      if (sessions) {
+        // Preserve the legacy host's original promise timing while using the
+        // rc2 projection fallback only when the full-list method is absent.
+        const refreshed = typeof sessions.refresh === 'function'
+          ? sessions.refresh()
+          : refreshAfterMigration(sessions, report)
+        void refreshed.then(() => {
+          if (active && !controller.signal.aborted) return refreshMigratedTitles(sessions, report, controller.signal, () => active)
+        }).catch(error => { if (active) console.warn('[session-optimizer] converted conversation titles:', error) })
+      }
       void syncWorkspaceMemberships(ctx.get('workspaces'), report, controller.signal, () => active)
         .catch(error => { if (active) console.warn('[session-optimizer] project grouping sync:', error) })
     }
@@ -125,7 +145,6 @@ export function apply(ctx: ClientContext): void {
       if (report) announced = true
       reconcile(report)
       const sessions = ctx.get('sessions') as SessionsService | undefined
-      if (!report) void sessions?.refresh().catch(() => undefined)
       if (!sessions || !report) return
       void fetchSettings(controller.signal).then(async settings => {
         if (!active) return

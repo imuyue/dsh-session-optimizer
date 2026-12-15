@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { fileSizeText } from '@deepseek-ai/dsh-client-ui-primitives'
+import { fileSizeText } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { fetchSource } from './api.ts'
 import { sourceBadge } from './transfer-contract.ts'
 import { hydrateSessionTitles } from './session-titles.ts'

@@ -2,10 +2,11 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, it, expect } from 'vitest'
 import * as Optimizer from '../src/index.ts'
+import TestSessionDataService from './session-data-fixture.ts'
 
 describe('hybrid isolated lifecycle on host-valid paths', () => {
   for (const storageThread of ['inline', 'worker'] as const) it(`drains acknowledged events on disposal and preserves lists across three mounts (${storageThread})`, async () => {
@@ -14,9 +15,10 @@ describe('hybrid isolated lifecycle on host-valid paths', () => {
     const expected = new Map<string, unknown[]>()
     try {
       for (let round = 0; round < 3; round++) {
-        const ctx = new Context()
-        try {
-          await ctx.plugin(SessionStore)
+          const ctx = new Context()
+          try {
+            await ctx.plugin(SessionStore)
+            await ctx.plugin(TestSessionDataService, {})
           await ctx.plugin(Optimizer, { ...config, newSessionBackend: round === 1 ? 'sqlite' : 'jsonl' })
           const persistence = ctx.get('sessionPersistence')
           expect((await persistence.list()).map(s=>String(s.header.id)).sort()).toEqual([...expected.keys()].sort())
@@ -26,9 +28,10 @@ describe('hybrid isolated lifecycle on host-valid paths', () => {
           }
           const id = `lifecycle-${storageThread}-${round}` as SessionId
           const sessions = ctx.get('sessions')
-          const session = sessions.prepare(id, { meta: { cwd: base, isSeeded: false } })
+          const data = await ctx.sessionData.create(id, { cwd: base, isSeeded: false })
+          const session = sessions.prepare(data, { mode: 'create' })
           const writer = await persistence.create(session.header, {})
-          sessions.enter(session); sessions.announce(session)
+          const detach = sessions.enter(session); ctx.effect(() => detach, 'test session lifetime'); sessions.announce(session)
           session.append('turn/start', { turn: 1 })
           session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
           await sessions.flush(session)
@@ -42,6 +45,7 @@ describe('hybrid isolated lifecycle on host-valid paths', () => {
       const verify = new Context()
       try {
         await verify.plugin(SessionStore)
+        await verify.plugin(TestSessionDataService, {})
         await verify.plugin(Optimizer, { ...config, newSessionBackend: 'sqlite' })
         for (const [id, events] of expected) {
           const reader = await verify.get('sessionPersistence').open(id as SessionId, 'read')

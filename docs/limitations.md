@@ -52,7 +52,7 @@
 * Windows 没有 `flock`，租约是锁文件加存活检查；被杀死进程留下的锁会在该进程消失后被回收。
 * **Windows 上，本进程只要还持有一个连接（哪怕 `readOnly: true`），就无法重命名或删除该库及其 `-wal`/`-shm`** —— 系统返回 `EBUSY`（目录则是 `EPERM`），重试也不会成功，因为句柄是自己的。转换、修复与“从外部删除会话目录”都会先经 `releaseStore()` 丢掉缓存连接再动文件；绕过它去直接 `rm`/`rename` 会失败。这不是本插件独有的约束：[SQLite 官方](https://sqlite.org/forum/forumpost/0fb1970c064b4ea7?t=h)也说明过，重命名正在使用的库文件从来都不安全。
 * 目录与文件权限（`0700`/`0600`）按 POSIX 语义执行；Windows 上是尽力而为，实际取决于文件系统 ACL。
-* 目标环境为 DSH `>=0.2.2-rc.1`、Node `>=24.9.0`。库内记录 `dsh_contract_version = 4`，不同契约在打开时拒绝。
+* 目标环境为 DSH `^0.3.0-rc.2`、Node `>=24.22.3`。库内记录 `dsh_contract_version = 4`，不同契约在打开时拒绝。
 
 ## 隐私与访问
 

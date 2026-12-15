@@ -23,7 +23,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { fileSizeText } from '@deepseek-ai/dsh-client-ui-primitives'
+import { fileSizeText } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { checkForUpdate, fetchOverview, fetchSettings, saveSettings } from './api.ts'
 import type { Overview, Preferences, SettingsAnswer } from './types.ts'
 import { type Text, localeOf, textOf } from './i18n.ts'

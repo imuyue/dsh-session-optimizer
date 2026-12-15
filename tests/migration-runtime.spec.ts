@@ -14,6 +14,7 @@ function fixture(subagents?: { listDescendants(id: SessionId, signal?: AbortSign
   const handle = { agent, dispose: vi.fn(async () => { calls.push('dispose'); agents.delete(id) }) }
   const loop = {
     createAgent: vi.fn(async function(this: unknown, ..._args: unknown[]) { agents.set(id, agent); return handle }),
+    createFromData: vi.fn(async function(this: unknown, ..._args: unknown[]) { agents.set(id, agent); return handle }),
     resumeWith: vi.fn(async function(this: unknown, ..._args: unknown[]) { agents.set(id, agent); return handle }),
     resume: vi.fn(async function(this: unknown, ..._args: unknown[]) { agents.set(id, agent); return handle }),
   }
@@ -26,7 +27,7 @@ function fixture(subagents?: { listDescendants(id: SessionId, signal?: AbortSign
   const watcher = new MigrationRuntime(runtime); cleanups.push(() => { watcher.dispose() })
   return { watcher, runtime, loop, agents, agent, handle, state, calls }
 }
-it.each(['createAgent', 'resume', 'resumeWith'] as const)('forwards original factory and releases via the exact official handle: %s', async name => {
+it.each(['createAgent', 'createFromData', 'resume', 'resumeWith'] as const)('forwards original factory and releases via the exact official handle: %s', async name => {
   const f = fixture(), owner = {}, options = { sessionId: id }
   const result = await f.loop[name](owner, options)
   expect(result).toBe(f.handle)
@@ -82,10 +83,20 @@ it('rechecks after flush, joins the same pending release and never disposes whil
   f.state.running = false; await vi.advanceTimersByTimeAsync(1000); await first
   expect(f.handle.dispose).toHaveBeenCalledTimes(1)
 })
-it('does not steal handles created before observation and does not dispose agents on uninstall', async () => {
-  const f = fixture(); f.agents.set(id, f.agent)
-  await expect(f.watcher.prepare(id)).rejects.toThrow('监听启用前')
-  f.watcher.dispose(); expect(f.handle.dispose).not.toHaveBeenCalled(); expect(f.agents.has(id)).toBe(true)
+it('waits for a preexisting agent to finish its owned lifetime without disposing it', async () => {
+  vi.useFakeTimers()
+  const f = fixture(); f.agents.set(id, f.agent); f.state.running = true
+  const notice = vi.fn(), operation = f.watcher.prepare(id, notice)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(f.handle.dispose).not.toHaveBeenCalled()
+  f.state.running = false
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(f.handle.dispose).not.toHaveBeenCalled()
+  expect(notice).toHaveBeenCalledWith(expect.stringContaining('既有生命周期'))
+  f.agents.delete(id)
+  await vi.advanceTimersByTimeAsync(1000)
+  await operation
+  expect(f.handle.dispose).not.toHaveBeenCalled()
 })
 it('aborts passive waiting on uninstall and restores factories', async () => {
   vi.useFakeTimers(); const f = fixture(), wrapped = f.loop.resume; await f.loop.resume(); f.state.running = true

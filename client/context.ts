@@ -34,12 +34,14 @@ export interface SlotsService {
 /**
  * The `sessions` service, as far as this bundle uses it.
  *
- * `refresh` reloads the sidebar, while `binding` reads an existing retained
- * conversation without acquiring or releasing anybody else's reference.
- * The implementation-specific rc1 recovery adapter is kept in session-recovery.ts.
+ * `refreshProjections` reloads retained projection state, while `binding` reads
+ * an existing retained conversation without acquiring or releasing anybody
+ * else's reference. Older 0.2.x hosts also exposed an optional `refresh` list
+ * method; keep it feature-detected for those hosts, but do not require it on
+ * current DSH clients.
  */
 export interface SessionsService {
-  refresh(): Promise<void>
+  refresh?(): Promise<void>
   refreshProjections?(id: string): Promise<void>
   binding?(id: string): { session: unknown } | undefined
 }

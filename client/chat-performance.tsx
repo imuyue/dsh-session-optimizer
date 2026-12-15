@@ -37,6 +37,16 @@ interface EffectsProps {
   readonly useSession: <T>(select: (snapshot: SessionSnapshot) => T) => T
 }
 
+/** The public Slots service only guarantees inject/register; the chat adapter
+ * additionally needs the live inspection methods exposed by SlotCore. */
+function flowSlotsOf(value: unknown): FlowSlots | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const candidate = value as Partial<FlowSlots>
+  const methods: readonly (keyof FlowSlots)[] = ['spec', 'entries', 'entriesOfSlot', 'subscribe', 'inject', 'register']
+  return methods
+    .every(key => typeof candidate[key] === 'function') ? candidate as FlowSlots : undefined
+}
+
 /** Only attach to the unique flow in this composer's nearest conversation ancestor. */
 export function findChatFlowHost(marker: Element): Element | undefined {
   let ancestor = marker.parentElement
@@ -50,6 +60,11 @@ export function findChatFlowHost(marker: Element): Element | undefined {
 
 /** Additive phase one. The official flow, its child authorization and DOM remain owned by DSH. */
 export function installChatPerformance(ctx: ChatPerformanceContext, source: ChatPerformanceSource, options: ChatPerformanceOptions = {}): () => void {
+  const slots = flowSlotsOf(ctx.slots)
+  if (slots === undefined) {
+    try { options.onEffectiveChange?.({ registered: false, historyPreview: false, virtualChat: false, phase: 'official', reason: 'unsupported-slots-api' }) } catch { /* diagnostic only */ }
+    return () => undefined
+  }
   let disposed = false, registering = false, registered = false
   let release: (() => void) | undefined
   let failedRevision: string | undefined
@@ -94,13 +109,13 @@ export function installChatPerformance(ctx: ChatPerformanceContext, source: Chat
     if (!gate.historyPreview) { clear(); reason = 'disabled'; report(); return }
     if (failedRevision === snapshot.state?.revision) { report(); return }
     if (registered) { report(); return }
-    const flow = ctx.slots.spec('conversation.chat.flow'), dock = ctx.slots.spec('conversation.composer.dock')
+    const flow = slots.spec('conversation.chat.flow'), dock = slots.spec('conversation.composer.dock')
     if (flow?.kind !== 'single' || flow.scope !== 'session' || dock?.kind !== 'list' || dock.scope !== 'session'
-      || !compatibleOfficialFlow(ctx.slots.entries('conversation.chat.flow'))) { reason = 'unsupported-official-flow'; report(); return }
+      || !compatibleOfficialFlow(slots.entries('conversation.chat.flow'))) { reason = 'unsupported-official-flow'; report(); return }
     registering = true
     try {
-      release = ctx.slots.inject('conversation.composer.dock', () => {
-        const remove = ctx.slots.register({ name: 'conversation.composer.dock', id: 'dso-phase-one-effects', order: 100 }, ChatEffects)
+      release = slots.inject('conversation.composer.dock', () => {
+        const remove = slots.register({ name: 'conversation.composer.dock', id: 'dso-phase-one-effects', order: 100 }, ChatEffects)
         registered = true; reason = 'registered-additive-phase-one'; report()
         return () => { registered = false; remove() }
       })
@@ -109,8 +124,8 @@ export function installChatPerformance(ctx: ChatPerformanceContext, source: Chat
     } finally { registering = false }
   }
   const unsubscribe = source.subscribe(reconcile)
-  const unwatch = ctx.slots.subscribe('conversation.chat.flow', () => {
-    if (!compatibleOfficialFlow(ctx.slots.entries('conversation.chat.flow'))) { clear(); reason = 'official-flow-changed'; report() }
+  const unwatch = slots.subscribe('conversation.chat.flow', () => {
+    if (!compatibleOfficialFlow(slots.entries('conversation.chat.flow'))) { clear(); reason = 'official-flow-changed'; report() }
     else reconcile()
   })
   const dispose = () => { if (disposed) return; disposed = true; unsubscribe(); unwatch(); clear(); reason = 'disabled'; report() }

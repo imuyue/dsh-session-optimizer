@@ -55,7 +55,7 @@ import { PAGE_TRANSFER_POLICY, registerPageTransferPolicy } from './page-transfe
 import { InlineExecutor, type StorageExecutor } from './executor.ts'
 import { databasePath, decodeSegment, encodeSegment, sessionDir } from './format.ts'
 import { SessionWriteLease } from './lease.ts'
-import { attachMigrationJournal } from './migrate.ts'
+import { attachMigrationJournal, startAutomaticMigration, waitForAutomaticMigration, type MigrationHost } from './migrate.ts'
 import { installMigrationRuntime } from './migration-runtime.ts'
 import { cloneWorkspaceAttacher, readWorkspaceMemberships, type MigrationWorkspaceRegistry } from './migration-workspace.ts'
 import { createMigrationHistoryTool } from './migration-history-tool.ts'
@@ -78,6 +78,18 @@ import {
 } from './storage.ts'
 import { WorkerExecutor } from './worker-client.ts'
 import { warmRecentSessions, type WarmupReport } from './warmup.ts'
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  signal.throwIfAborted()
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => { signal.removeEventListener('abort', abort) }
+    const abort = (): void => { cleanup(); reject(signal.reason) }
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(value => { cleanup(); resolve(value) }, error => { cleanup(); reject(error) })
+    if (signal.aborted) abort()
+  })
+}
 
 /** Plugin name, also used as the logger prefix. */
 export const name = 'session-persistence-optimizer'
@@ -1287,20 +1299,69 @@ async function mountHybrid(
   ctx.logger.info(
     `${name}: hybrid mode, ${catalog.size} routed session(s), catalog "${catalog.location}", new sessions on "${routerConfig.newSessionBackend}"`,
   )
-  // The console gets the same two members the router holds, so a migration it
-  // starts goes through the engine and updates the catalog the router reads.
+  type SessionCatalog = {
+    list(request: Record<string, never>, signal: AbortSignal): Promise<{
+      items: readonly { sessionId: SessionId; origin?: string; blank: boolean }[]
+    }>
+  }
+  type WorkspaceArchive = { readonly archivedSessionIds: readonly SessionId[] }
+  let resolveIdentityServices!: (services: { catalog: SessionCatalog; workspace: WorkspaceArchive }) => void
+  const identityServicesReady = new Promise<{ catalog: SessionCatalog; workspace: WorkspaceArchive }>(resolve => {
+    resolveIdentityServices = resolve
+  })
+  const identityServicesFiber = ctx.inject(['sessionController', 'workspaceRegistry'], identityCtx => {
+    resolveIdentityServices({
+      catalog: identityCtx.get('sessionController') as SessionCatalog,
+      workspace: identityCtx.get('workspaceRegistry') as WorkspaceArchive,
+    })
+  })
+  ctx.effect(function* () { yield identityServicesFiber.dispose }, `${name} migration identity services`)
+  // The console and activation-time coordinator share the same two mounted
+  // backends and catalog used by the router.
+  const migrations: MigrationHost = {
+    prepareSession: prepareMigrationSession,
+    migrationSessionIds: async signal => {
+      const services = await awaitWithSignal(identityServicesReady, signal)
+      const listSignal = signal ?? new AbortController().signal
+      // This is the same Host catalog consumed by DSH's Session sidebar. The
+      // global archive set adds hidden-but-restorable rows back; intersecting
+      // both with the provider's physical list below excludes orphan log files.
+      const visible = await services.catalog.list({}, listSignal)
+      signal?.throwIfAborted()
+      const ids = new Set(visible.items
+        .filter(item => item.origin !== 'subagent')
+        .map(item => String(item.sessionId)))
+      // Archive is global recoverability state, not Workspace membership or
+      // persistence-root metadata; archived subagents stay recoverable too.
+      // Provider-list intersection below removes stale ids.
+      for (const id of services.workspace.archivedSessionIds) ids.add(String(id))
+      return ids
+    },
+    attachClone: cloneWorkspaceAttacher(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined),
+    catalog,
+    sqlite: { id: 'sqlite', root: console.root, persistence: sqliteMember },
+    jsonl: { id: 'jsonl', root: resolve(config.jsonlRoot), persistence: jsonlMember, compression: 'zstd' },
+  }
+  const automaticMigration = new AbortController()
+  // Mount-focused tests may explicitly disable activation work; production
+  // bundle activation always starts it. The disposer joins the runner so member
+  // providers remain alive until any in-flight item has released its leases.
+  const autoMigrationEnabled = process.env.NODE_ENV !== 'test' || process.env.DSH_AUTO_MIGRATION_TEST === '1'
+  if (autoMigrationEnabled) {
+    const automaticJob = startAutomaticMigration(migrations, automaticMigration.signal)
+    ctx.effect(function* () {
+      yield async () => {
+        automaticMigration.abort(new Error('自动会话迁移已随插件卸载停止。'))
+        await waitForAutomaticMigration(automaticJob)
+      }
+    }, `${name} automatic migration`)
+  }
   return {
     ...console,
     preferences: { host: preferences, formats },
     about: pluginAbout,
     workspaceMemberships: ids => readWorkspaceMemberships(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined, ids),
-    migrations: {
-      prepareSession: prepareMigrationSession,
-      attachClone: cloneWorkspaceAttacher(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined),
-      catalog,
-      sqlite: { id: 'sqlite', root: console.root, persistence: sqliteMember },
-      jsonl: { id: 'jsonl', root: resolve(config.jsonlRoot), persistence: jsonlMember, compression: 'zstd' },
-    },
+    migrations,
   }
 }
 

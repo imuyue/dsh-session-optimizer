@@ -8,7 +8,7 @@ npm run build      # host + client
 npm test           # vitest
 ```
 
-Node.js `>=24.9.0` and DSH `0.2.2-rc.1` are the supported versions. Python is only needed to regenerate the benchmark charts.
+Node.js `>=24.22.3` and DSH `0.3.0-rc.2` are the supported versions. Python is only needed to regenerate the benchmark charts.
 
 ## Before you open a pull request
 

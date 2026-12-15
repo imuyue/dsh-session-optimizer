@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import * as Plugin from '../src/index.ts'
 import { InlineExecutor } from '../src/executor.ts'
@@ -16,12 +17,22 @@ import { publishDatabase, writeSqliteSession, mountJsonl, findJsonlArtifact, rea
 import { SessionBackendCatalog } from '../src/catalog.ts'
 import { runMigration, migrationById, type MigrationJob } from '../src/migrate.ts'
 import { registerConsole, type ConsoleConfig } from '../src/console.ts'
+import TestSessionDataService from './session-data-fixture.ts'
 
 // Independent regressions for the five adjudicated runtime defects.
 // All runtime execution is restricted to local_vm_linux and synthetic mkdtemp roots.
 const settings = { journalMode: 'wal', synchronous: 'full', busyTimeoutMs: 1000 } as const
 const roots: string[] = []
 const cleanup: Array<() => Promise<unknown> | void> = []
+
+async function prepareSession(ctx: Context, id: ReturnType<typeof SessionId>) {
+  const data = await ctx.sessionData.create(id, { cwd: '/work/regressions', isSeeded: false })
+  const session = ctx.sessions.prepare(data, { mode: 'create' })
+  const detach = ctx.sessions.enter(session)
+  ctx.effect(() => detach, 'test session lifetime')
+  ctx.sessions.announce(session)
+  return session
+}
 async function root(): Promise<string> {
   const path = await mkdtemp(join(tmpdir(), 'dsh-five-regressions-'))
   roots.push(path)
@@ -50,7 +61,10 @@ function tagOf(log: readonly SessionEvent[]): unknown {
 async function mount(path: string, mode: 'inline' | 'worker', live = false): Promise<Context> {
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
-  if (live) await ctx.plugin(SessionStore)
+  if (live) {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(TestSessionDataService, {})
+  }
   await ctx.plugin(Plugin, { root: path, storageThread: mode, writeBatchMaxDelayMs: 60000 })
   return ctx
 }
@@ -155,7 +169,7 @@ describe('MERGED-02: acknowledgement, durable state and cursor agree', () => {
 
   it.each(['inline', 'worker'] as const)('%s public live-buffer flush recovers without duplicate or lost events', async (mode) => {
     const base = await root(), ctx = await mount(base, mode, true)
-    const session = ctx.sessions.create(SessionId('live-buffer'))
+    const session = await prepareSession(ctx, SessionId('live-buffer'))
     const writer = await ctx.sessionPersistence.create(session.header)
     cleanup.push(() => writer.close())
     session.append('turn/start', { turn: 1 })

@@ -24,6 +24,11 @@ export const SUPPORTED = [
     sha256: 'e9af25a01168a8405730c107471cbd6befccfab3294e793b10e1467c57255852',
     line: 'const events=new SessionEventStream(this.remote,this.sessionAddress(),{',
   },
+  {
+    version: '0.3.0-rc.2',
+    sha256: '342d90e4843ff89d91e6fba1d7ad9749f102bb375480667a6197025466230054',
+    line: 'new SessionEventStream(this.remote,this.sessionAddress(),{publish:change=>{if(generation!==this.openGeneration||this.events!==events)return;this.acceptEventChange(change)},failed:error=>{this.failEventStream(events,generation,error)',
+  },
 ]
 
 const CALL = 'new SessionEventStream(this.remote'

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { fileSizeText } from '@deepseek-ai/dsh-client-ui-primitives'
+import { fileSizeText } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { fetchOverview } from './api.ts'
 import { hydrateUsageTitles } from './usage-titles.ts'
 import type { Overview, UsageRow } from './types.ts'

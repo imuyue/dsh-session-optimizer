@@ -15,13 +15,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import * as SqliteSessionPersistence from '../src/index.ts'
+import TestSessionDataService from './session-data-fixture.ts'
 
 const roots: string[] = []
 const contexts: Context[] = []
+
+async function prepareSession(ctx: Context, id: ReturnType<typeof SessionId>) {
+  const data = await ctx.sessionData.create(id, { cwd: '/tmp/dsh-session-optimizer-tests', isSeeded: false })
+  const session = ctx.sessions.prepare(data, { mode: 'create' })
+  const detach = ctx.sessions.enter(session)
+  ctx.effect(() => detach, 'test session lifetime')
+  ctx.sessions.announce(session)
+  return session
+}
 
 /** A window long enough that no timer can fire inside one test. */
 const NO_TIMER_WINDOW_MS = 60_000
@@ -40,6 +50,7 @@ async function mount(): Promise<Context> {
   roots.push(root)
   const ctx = new Context()
   await ctx.plugin(SessionStore)
+  await ctx.plugin(TestSessionDataService, {})
   await ctx.plugin(SqliteSessionPersistence, {
     root,
     storageThread: 'inline',
@@ -61,7 +72,7 @@ async function readAll(persistence: Context['sessionPersistence'], id: ReturnTyp
 describe('flushing a write handle', () => {
   it('writes the events still inside the batching window', async () => {
     const ctx = await mount()
-    const session = ctx.sessions.create(SessionId('flush-drains-buffer'))
+    const session = await prepareSession(ctx, SessionId('flush-drains-buffer'))
     const handle = await ctx.sessionPersistence.create(session.header)
 
     session.append('turn/start', { turn: 1 })
@@ -78,7 +89,7 @@ describe('flushing a write handle', () => {
 
   it('reports the flush as the barrier even when the window is long', async () => {
     const ctx = await mount()
-    const session = ctx.sessions.create(SessionId('flush-then-append'))
+    const session = await prepareSession(ctx, SessionId('flush-then-append'))
     const handle = await ctx.sessionPersistence.create(session.header)
 
     session.append('turn/start', { turn: 1 })
