@@ -174,6 +174,8 @@ export interface MigrationHost {
   readonly sqlite: MigrationBackend
   readonly jsonl: MigrationBackend
   readonly prepareSession?: (id: string, notice?: (message?: string) => void, signal?: AbortSignal) => Promise<void>
+  /** Canonical DSH session identities (visible conversations plus recoverable archives). */
+  readonly migrationSessionIds?: (signal?: AbortSignal) => Promise<ReadonlySet<string>>
   /** Called after a clone's files and route are committed, only for the mounted pair. */
   readonly attachClone?: (sourceId: string, targetId: string) => Promise<void>
 }
@@ -494,20 +496,28 @@ export function startAutomaticMigration(host: MigrationHost, signal?: AbortSigna
     const targetPersistence = target.persistence
     if (persistence === undefined || targetPersistence === undefined) throw new MigrationError('自动迁移需要同时挂载 JSONL 和 SQLite 后端。')
     const targetStore = targetPersistence
+    const allowedSessionIds = await host.migrationSessionIds?.(signal)
+    if (allowedSessionIds === undefined) {
+      throw new MigrationError('无法读取 DSH 当前会话与归档清单；为避免迁移野会话，本次自动扫描已停止。')
+    }
 
     signal?.throwIfAborted()
     // The provider list, not directory names, defines session identities. It
     // excludes orphan files and stray directories that the manual diagnostic
     // picker intentionally keeps visible.
     const listed = await persistence.list(signal === undefined ? undefined : { signal })
-    const materialized = listed.filter(snapshot => snapshot.location?.kind === 'jsonl'
+    const physicalSessions = listed.filter(snapshot => snapshot.location?.kind === 'jsonl'
       && typeof snapshot.location.path === 'string')
+    const materialized = physicalSessions.filter(snapshot => allowedSessionIds.has(String(snapshot.header.id))
+      && snapshot.header.origin !== 'subagent')
     job.progress = { phase: 'scanning', completed: 0, total: materialized.length }
     publish()
 
     const selected = new Set<string>()
     let cursor = 0, scanned = 0
-    let skipped = 0
+    // Provider-valid files outside DSH's visible/recoverable identity set are
+    // wild sessions, not migration candidates.
+    let skipped = physicalSessions.length - materialized.length
     async function scanWorker(): Promise<void> {
       while (true) {
         signal?.throwIfAborted()
@@ -516,13 +526,13 @@ export function startAutomaticMigration(host: MigrationHost, signal?: AbortSigna
         if (snapshot === undefined) return
         const id = String(snapshot.header.id)
         try {
-          if (snapshot.header.cwd === undefined || snapshot.header.cwd === '' || id === '') {
+          if (id === '') {
             skipped++
             continue
           }
           const copy = await readJsonlSession(source.root, id)
           if (copy === undefined || copy.problem !== undefined || copy.incomplete === true
-            || String(copy.header.id) !== id || copy.header.cwd === undefined || copy.header.cwd === '') {
+            || String(copy.header.id) !== id || copy.header.origin === 'subagent') {
             skipped++
             continue
           }
@@ -538,7 +548,7 @@ export function startAutomaticMigration(host: MigrationHost, signal?: AbortSigna
             }).catch(() => undefined)
             : undefined
           const targetIsValid = targetCopy !== undefined && !targetCopy.incomplete
-            && String(targetCopy.header.id) === id && targetCopy.header.cwd !== undefined
+            && String(targetCopy.header.id) === id
             && targetCopy.state === 'ready' && !targetCopy.torn
           const targetIsPending = targetSnapshot !== undefined && targetSnapshot.location === undefined
           if (route !== 'jsonl' && (targetIsValid || targetIsPending)) skipped++
@@ -1243,8 +1253,8 @@ export async function runMigration(
         const copy = await readSource(backend, id)
         if (copy === undefined) continue
         if (options.strictSource === true && (copy.problem !== undefined || copy.incomplete === true
-          || String(copy.header.id) !== id || copy.header.cwd === undefined)) {
-          throw new MigrationError(`the source session is not a complete, visible DSH conversation (${id})`)
+          || String(copy.header.id) !== id || copy.header.origin === 'subagent')) {
+          throw new MigrationError(`the source session is not a complete, recognized DSH conversation (${id})`)
         }
         let path = explicit ? entries.get(id)?.path : undefined
         if (path === undefined && backend.id === 'jsonl') path = (await findJsonlArtifact(backend.root, id))?.path
@@ -1319,8 +1329,8 @@ export async function runMigration(
         throw new MigrationError(`the source log is incomplete; left the source and target unchanged (${copy.problem ?? 'streaming stopped at a broken record'})`)
       }
       if (options.strictSource === true && (copy.problem !== undefined
-        || String(copy.header.id) !== sourceId || copy.header.cwd === undefined)) {
-        throw new MigrationError(`the source session is not a complete, visible DSH conversation (${sourceId})`)
+        || String(copy.header.id) !== sourceId || copy.header.origin === 'subagent')) {
+        throw new MigrationError(`the source session is not a complete, recognized DSH conversation (${sourceId})`)
       }
       item.expected = copy.events.length
       // The conversation is about to live on *this* host, so its cwd is settled

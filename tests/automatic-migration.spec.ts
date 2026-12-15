@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent, type SessionHeader, type SessionOrigin } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { afterEach, expect, it, vi } from 'vitest'
 import * as SqliteSessionPersistence from '../src/index.ts'
@@ -13,11 +13,15 @@ import { mountJsonl, releaseJsonlMount } from '../src/transfer.ts'
 const bases: string[] = []
 const contexts: Context[] = []
 const roots: string[] = []
+const visibleIds = new Set<string>()
+const archivedIds = new Set<string>()
 afterEach(async () => {
   await detachMigrationJournal()
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose().catch(() => undefined)
   for (const root of roots.splice(0)) await releaseJsonlMount(root)
   for (const base of bases.splice(0)) await rm(base, { recursive: true, force: true })
+  visibleIds.clear()
+  archivedIds.clear()
   vi.useRealTimers()
 })
 
@@ -33,24 +37,26 @@ async function fixture() {
   const catalog = await SessionBackendCatalog.open(join(base, 'state'))
   const host: MigrationHost = {
     catalog,
+    migrationSessionIds: async () => new Set([...visibleIds, ...archivedIds]),
     jsonl: { id: 'jsonl', root: jsonlRoot, persistence: jsonl.persistence, compression: 'zstd' },
     sqlite: { id: 'sqlite', root: sqliteRoot, persistence: ctx.sessionPersistence },
   }
   return { base, jsonlRoot, sqliteRoot, jsonl, ctx, catalog, host }
 }
 
-function header(id: string, cwd: string | undefined): SessionHeader {
+function header(id: string, cwd: string | undefined, origin?: SessionOrigin): SessionHeader {
   return {
     version: 4,
     id: SessionId(id),
     createdAt: 1_700_000_000_000,
     ...(cwd === undefined ? {} : { cwd }),
+    ...(origin === undefined ? {} : { origin }),
     isSeeded: false,
     delegationDepth: 0,
   }
 }
-async function seed(persistence: SessionPersistence, id: string, cwd: string | undefined): Promise<void> {
-  const handle = await persistence.create(header(id, cwd), {})
+async function seed(persistence: SessionPersistence, id: string, cwd: string | undefined, origin?: SessionOrigin): Promise<void> {
+  const handle = await persistence.create(header(id, cwd, origin), {})
   try {
     const events = [
       { type: 'turn/start', seq: 0, time: 1_700_000_000_001, data: { turn: 1 } },
@@ -64,31 +70,61 @@ async function settled(job: ReturnType<typeof startAutomaticMigration>): Promise
   await vi.waitFor(() => expect(job.status).not.toBe('running'), { timeout: 10_000 })
 }
 
-it('migrates only materialized, provider-listed, strict and visible sessions', async () => {
+it('migrates the DSH visible catalog and recoverable archives, not the rest of a large provider root', async () => {
   const f = await fixture()
-  await seed(f.jsonl.persistence, 'valid-session', f.base)
+  const activeIds = Array.from({ length: 29 }, (_, i) => `active-${String(i + 1).padStart(2, '0')}`)
+  for (const id of activeIds) {
+    await seed(f.jsonl.persistence, id, f.base)
+    visibleIds.add(id)
+  }
+  // Archived histories stay eligible even if their old header no longer has cwd.
+  await seed(f.jsonl.persistence, 'archived-session', undefined)
+  archivedIds.add('archived-session')
   await seed(f.jsonl.persistence, 'missing-cwd', undefined)
+  await seed(f.jsonl.persistence, 'subagent-session', f.base, 'subagent')
+  visibleIds.add('subagent-session') // Header origin remains authoritative.
   await mkdir(join(f.jsonlRoot, 'project', 'orphan-directory'), { recursive: true })
   await writeFile(join(f.jsonlRoot, 'project', 'orphan-directory', 'notes.txt'), 'not a DSH session')
 
-  const job = startAutomaticMigration(f.host)
+  const persistence = f.jsonl.persistence
+  const originalList = persistence.list.bind(persistence)
+  const real = await originalList()
+  const template = real[0]!
+  const extras = Array.from({ length: 811 - real.length }, (_, i) => ({
+    ...template,
+    header: { ...template.header, id: SessionId(`wild-${String(i).padStart(4, '0')}`) },
+  }))
+  const inflated = new Proxy(persistence, {
+    get(target, key, receiver) {
+      if (key === 'list') return async (options?: Parameters<SessionPersistence['list']>[0]) => [...await originalList(options), ...extras]
+      const value = Reflect.get(target, key, receiver) as unknown
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  }) as SessionPersistence
+  const host: MigrationHost = { ...f.host, jsonl: { ...f.host.jsonl, persistence: inflated } }
+
+  const job = startAutomaticMigration(host)
   await settled(job)
 
   expect(job.status).toBe('completed')
   expect(job.automatic).toBe(true)
-  expect(job.progress).toMatchObject({ phase: 'converting', completed: 1, total: 1 })
-  expect(job.scanSkipped).toBe(1)
-  expect(job.report?.items.map(item => item.sourceSession)).toEqual(['valid-session'])
-  expect(job.report?.items[0]).toMatchObject({ status: 'migrated', transferred: 2 })
-  expect(await f.ctx.sessionPersistence.stat(SessionId('valid-session'))).toBeDefined()
+  expect(job.progress).toMatchObject({ phase: 'converting', completed: 30, total: 30 })
+  expect(job.scanSkipped).toBe(781)
+  expect(job.report?.items.map(item => item.sourceSession).sort()).toEqual([...activeIds, 'archived-session'].sort())
+  expect(job.report?.items.filter(item => item.status === 'migrated')).toHaveLength(30)
+  for (const id of [...activeIds, 'archived-session']) {
+    expect(await f.ctx.sessionPersistence.stat(SessionId(id))).toBeDefined()
+    expect(await f.jsonl.persistence.stat(SessionId(id))).toBeUndefined()
+  }
   expect(await f.ctx.sessionPersistence.stat(SessionId('missing-cwd'))).toBeUndefined()
+  expect(await f.ctx.sessionPersistence.stat(SessionId('subagent-session'))).toBeUndefined()
   expect(await f.ctx.sessionPersistence.stat(SessionId('orphan-directory'))).toBeUndefined()
-  expect(await f.jsonl.persistence.stat(SessionId('valid-session'))).toBeUndefined()
 })
 
 it('keeps an existing effective SQLite copy and returns the same running job', async () => {
   const f = await fixture()
   await seed(f.jsonl.persistence, 'already-sqlite', f.base)
+  visibleIds.add('already-sqlite')
   await seed(f.ctx.sessionPersistence, 'already-sqlite', f.base)
   f.catalog.route('already-sqlite', 'sqlite')
   await f.catalog.save()
@@ -109,6 +145,7 @@ it('waits for the owning session to become idle before replacing the source', as
   vi.useFakeTimers()
   const f = await fixture()
   await seed(f.jsonl.persistence, 'busy-session', f.base)
+  visibleIds.add('busy-session')
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   f.host.prepareSession = async (_id, notice) => {

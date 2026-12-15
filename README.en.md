@@ -94,10 +94,11 @@ dsh-session-optimizer replaces the JSONL session store with a SQLite one, adds a
    ```
 
 3. Restart DSH. The plugin automatically mounts SQLite alongside the existing JSONL
-   library; new conversations go to SQLite by default. It also scans and validates
-   existing effective sessions in the background, then migrates them in overwrite
-   mode while preserving their ids. A running conversation waits for a safe idle
-   point, and the original JSONL log is retained under `.replaced/` for recovery.
+   library; new conversations go to SQLite by default. It uses DSH's current
+   Session catalog plus recoverable archived IDs to select existing conversations,
+   then validates and migrates them in overwrite mode while preserving their ids.
+   A running conversation waits for a safe idle point, the original JSONL log is
+   retained under `.replaced/`, and unrecognized orphan files are excluded.
 
 The console's Conversion tab shows scan, wait and migration progress. The CLI remains
 available for manually managing other roots:

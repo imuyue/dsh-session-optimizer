@@ -79,6 +79,18 @@ import {
 import { WorkerExecutor } from './worker-client.ts'
 import { warmRecentSessions, type WarmupReport } from './warmup.ts'
 
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  signal.throwIfAborted()
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => { signal.removeEventListener('abort', abort) }
+    const abort = (): void => { cleanup(); reject(signal.reason) }
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(value => { cleanup(); resolve(value) }, error => { cleanup(); reject(error) })
+    if (signal.aborted) abort()
+  })
+}
+
 /** Plugin name, also used as the logger prefix. */
 export const name = 'session-persistence-optimizer'
 
@@ -1287,10 +1299,43 @@ async function mountHybrid(
   ctx.logger.info(
     `${name}: hybrid mode, ${catalog.size} routed session(s), catalog "${catalog.location}", new sessions on "${routerConfig.newSessionBackend}"`,
   )
+  type SessionCatalog = {
+    list(request: Record<string, never>, signal: AbortSignal): Promise<{
+      items: readonly { sessionId: SessionId; origin?: string; blank: boolean }[]
+    }>
+  }
+  type WorkspaceArchive = { readonly archivedSessionIds: readonly SessionId[] }
+  let resolveIdentityServices!: (services: { catalog: SessionCatalog; workspace: WorkspaceArchive }) => void
+  const identityServicesReady = new Promise<{ catalog: SessionCatalog; workspace: WorkspaceArchive }>(resolve => {
+    resolveIdentityServices = resolve
+  })
+  const identityServicesFiber = ctx.inject(['sessionController', 'workspaceRegistry'], identityCtx => {
+    resolveIdentityServices({
+      catalog: identityCtx.get('sessionController') as SessionCatalog,
+      workspace: identityCtx.get('workspaceRegistry') as WorkspaceArchive,
+    })
+  })
+  ctx.effect(function* () { yield identityServicesFiber.dispose }, `${name} migration identity services`)
   // The console and activation-time coordinator share the same two mounted
   // backends and catalog used by the router.
   const migrations: MigrationHost = {
     prepareSession: prepareMigrationSession,
+    migrationSessionIds: async signal => {
+      const services = await awaitWithSignal(identityServicesReady, signal)
+      const listSignal = signal ?? new AbortController().signal
+      // This is the same Host catalog consumed by DSH's Session sidebar. The
+      // global archive set adds hidden-but-restorable rows back; intersecting
+      // both with the provider's physical list below excludes orphan log files.
+      const visible = await services.catalog.list({}, listSignal)
+      signal?.throwIfAborted()
+      const ids = new Set(visible.items
+        .filter(item => item.origin !== 'subagent')
+        .map(item => String(item.sessionId)))
+      // Archive is global recoverability state, not Workspace membership or
+      // persistence-root metadata; provider-list intersection below removes stale ids.
+      for (const id of services.workspace.archivedSessionIds) ids.add(String(id))
+      return ids
+    },
     attachClone: cloneWorkspaceAttacher(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined),
     catalog,
     sqlite: { id: 'sqlite', root: console.root, persistence: sqliteMember },

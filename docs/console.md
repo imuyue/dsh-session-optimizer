@@ -46,7 +46,7 @@
 
 ## 转换语义
 
-* 插件启用后只扫描官方 JSONL provider 列出的持久化会话，并要求 header 中有 `cwd`、身份匹配且完整读取成功；仅有目录/文件名、无工作目录、provider 无法识别或严格读取失败的垃圾/异常文件不会转换。
+* 插件启用后以 DSH Session Controller 的会话列表和 Workspace Registry 的全局归档 ID 作为身份清单，再与官方 JSONL provider 实际持有的日志取交集；仅有目录/文件名、未被 DSH 识别的野会话、provider 无法识别或严格读取失败的垃圾/异常文件不会转换。归档会话即使隐藏或缺少 `cwd` 也会保留并转换。
 * 自动转换固定采用覆盖模式，保留 `session_id`；通过 staging 和回读验证后发布 SQLite，并把原 JSONL 日志移入 `<jsonlRoot>.replaced/<migrationId>/`，可用于回滚。
 * 当前运行中的会话会先等待空闲，并在官方生命周期允许时安全释放写句柄；等待期间页面显示状态，不取消当前工作。
 * 已路由到有效 SQLite 副本的会话不会被旧 JSONL 副本覆盖。

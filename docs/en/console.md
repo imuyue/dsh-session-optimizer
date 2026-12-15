@@ -46,7 +46,7 @@ Every route except `/migrate` opens databases with `new DatabaseSync(path, { rea
 
 ## Conversion semantics
 
-* On activation, the plugin scans only materialized sessions returned by the official JSONL provider. It requires a matching header identity, a working directory and a complete strict read; directory names, orphan files, unreadable logs and sessions without a working directory are never migration candidates.
+* On activation, the plugin uses the DSH Session Controller list plus the Workspace Registry's global archive IDs as the identity set, then intersects it with materialized logs returned by the official JSONL provider. Directory names, orphan files and unreadable logs are excluded; archived recoverable Sessions remain candidates even when hidden or missing `cwd`.
 * Automatic conversion always uses overwrite mode and keeps `session_id`. It stages and verifies the SQLite copy, then moves the original JSONL log to `<jsonlRoot>.replaced/<migrationId>/` so it remains recoverable.
 * A running conversation waits for the official lifecycle to reach a safe point before the write handle is released; the UI reports the wait instead of interrupting the work.
 * A session already routed to a valid SQLite copy is not overwritten by a stale JSONL duplicate.

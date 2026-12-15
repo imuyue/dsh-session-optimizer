@@ -27,10 +27,10 @@
 
 `cordis.patch.yml` 关掉官方 JSONL 持久化并挂载本插件。默认补丁会自动打开
 hybrid，并把 DSH 默认的 JSONL 根目录接到 `~/.dsh/sessions`。启用插件后，新会话
-写入 SQLite，插件会后台扫描官方 JSONL provider 确认可读、且带有工作目录的会话，
-严格校验后以覆盖模式迁入 SQLite。运行中的对话会等到安全释放后再处理；原始日志
-会移入 `<jsonlRoot>.replaced/<migrationId>/`，不会直接删除。无效 header、无工作目录、
-provider 不承认或严格读取失败的文件不会进入转换清单。
+写入 SQLite，插件会以 DSH Session 列表和全局归档 ID 为清单来源，再与 JSONL provider
+实际持有的日志取交集，严格校验后以覆盖模式迁入 SQLite。运行中的对话会等到安全
+释放后再处理；原始日志会移入 `<jsonlRoot>.replaced/<migrationId>/`，不会直接删除。
+野会话文件不在 DSH 列表或可恢复归档集合中，因此不会进入转换清单；归档会话仍会保留。
 
 ```yaml
 - id: session-persistence-jsonl
