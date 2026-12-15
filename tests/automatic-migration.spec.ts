@@ -69,9 +69,9 @@ async function seed(persistence: SessionPersistence, id: string, cwd: string | u
   } finally { await handle.close() }
 }
 async function settled(job: ReturnType<typeof startAutomaticMigration>): Promise<void> {
-  // The inflated scan plus 32 staged migrations can take longer than ten
-  // seconds on a shared Windows runner; keep the assertion, raise the deadline.
-  await vi.waitFor(() => expect(job.status).not.toBe('running'), { timeout: 60_000 })
+  // The inflated scan plus 32 staged migrations can take tens of seconds on a
+  // shared Windows runner; keep the assertion and leave ample deadline room.
+  await vi.waitFor(() => expect(job.status).not.toBe('running'), { timeout: 90_000 })
 }
 
 it('migrates valid roots and subagent trees, then preserves wild sessions', async () => {
@@ -138,7 +138,7 @@ it('migrates valid roots and subagent trees, then preserves wild sessions', asyn
   expect(await f.ctx.sessionPersistence.stat(SessionId('orphan-directory'))).toBeUndefined()
   expect(existsSync(join(f.jsonlRoot, 'project', 'orphan-directory', 'notes.txt'))).toBe(true)
   expect(existsSync(join(`${f.jsonlRoot}.replaced`, job.id))).toBe(true)
-})
+}, 120_000)
 
 it('keeps an effective SQLite copy and wild sessions, and returns the same running job', async () => {
   const f = await fixture()
