@@ -69,7 +69,9 @@ async function seed(persistence: SessionPersistence, id: string, cwd: string | u
   } finally { await handle.close() }
 }
 async function settled(job: ReturnType<typeof startAutomaticMigration>): Promise<void> {
-  await vi.waitFor(() => expect(job.status).not.toBe('running'), { timeout: 10_000 })
+  // The inflated scan plus 32 staged migrations can take longer than ten
+  // seconds on a shared Windows runner; keep the assertion, raise the deadline.
+  await vi.waitFor(() => expect(job.status).not.toBe('running'), { timeout: 60_000 })
 }
 
 it('migrates valid roots and subagent trees, then preserves wild sessions', async () => {
