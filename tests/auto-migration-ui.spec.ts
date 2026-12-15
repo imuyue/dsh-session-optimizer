@@ -78,12 +78,16 @@ it('shows automatic scanning progress without manual conversion controls', async
     status: 'running', startedAt: 1700000000000, automatic: true,
     progress: { phase: 'scanning', completed: 4 },
     scanSkipped: 2,
+    scanDeleted: 3,
+    scanDeleteFailed: 1,
   }])
   const tree = fixture.card(fixture.render())!
   const all = nodes(tree)
   expect(all.some(node => node.props.children === '自动迁移')).toBe(true)
   expect(all.some(node => node.props.children === '正在扫描会话')).toBe(true)
   expect(all.some(node => node.props.children === '扫描时跳过 2 个会话')).toBe(true)
+  expect(all.some(node => node.props.children === '已自动删除 3 个野会话')).toBe(true)
+  expect(all.some(node => node.props.children === '1 个野会话删除失败')).toBe(true)
   expect(all.some(node => Array.isArray(node.props.children) && node.props.children.join('') === '4 / —')).toBe(true)
   expect(all.some(node => node.type === 'input' || node.type === 'select')).toBe(false)
   expect(all.some(node => node.type === 'button' && String(node.props.children).includes('开始转换'))).toBe(false)

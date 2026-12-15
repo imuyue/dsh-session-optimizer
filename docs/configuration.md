@@ -30,7 +30,9 @@ hybrid，并把 DSH 默认的 JSONL 根目录接到 `~/.dsh/sessions`。启用�
 写入 SQLite，插件会以 DSH Session 列表和全局归档 ID 为清单来源，再与 JSONL provider
 实际持有的日志取交集，严格校验后以覆盖模式迁入 SQLite。运行中的对话会等到安全
 释放后再处理；原始日志会移入 `<jsonlRoot>.replaced/<migrationId>/`，不会直接删除。
-野会话文件不在 DSH 列表或可恢复归档集合中，因此不会进入转换清单；归档会话仍会保留。
+野会话文件不在 DSH 列表或可恢复归档集合中，因此不会进入转换清单；自动扫描完成后
+会删除这些野会话日志，但不会删除有效会话、归档会话及其子代理日志。若 DSH 未报告
+任何有效或归档会话，则不自动删除，以免错误根目录被清空。
 
 ```yaml
 - id: session-persistence-jsonl

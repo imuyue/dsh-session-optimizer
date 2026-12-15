@@ -1331,12 +1331,10 @@ async function mountHybrid(
       const ids = new Set(visible.items
         .filter(item => item.origin !== 'subagent')
         .map(item => String(item.sessionId)))
-      const origins = new Map(visible.items.map(item => [String(item.sessionId), item.origin]))
       // Archive is global recoverability state, not Workspace membership or
-      // persistence-root metadata; provider-list intersection below removes stale ids.
-      for (const id of services.workspace.archivedSessionIds) {
-        if (origins.get(String(id)) !== 'subagent') ids.add(String(id))
-      }
+      // persistence-root metadata; archived subagents stay recoverable too.
+      // Provider-list intersection below removes stale ids.
+      for (const id of services.workspace.archivedSessionIds) ids.add(String(id))
       return ids
     },
     attachClone: cloneWorkspaceAttacher(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined),

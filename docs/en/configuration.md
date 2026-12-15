@@ -33,7 +33,10 @@ set with logs actually held by the JSONL provider and strictly reads each source
 This excludes orphan files without discarding hidden but recoverable archived
 Sessions, including headers without a `cwd`. Live conversations wait for a safe
 release before overwrite migration to SQLite. The old JSONL log is moved to
-`<jsonlRoot>.replaced/<migrationId>/`; it is not deleted.
+`<jsonlRoot>.replaced/<migrationId>/`; it is not deleted. After scanning, wild
+JSONL sessions outside the DSH identity set and valid subagent trees are deleted
+automatically. Valid, archived and subagent logs are never removed by this
+cleanup; if DSH reports no valid or archived identities, nothing is auto-deleted.
 
 ```yaml
 - id: session-persistence-jsonl

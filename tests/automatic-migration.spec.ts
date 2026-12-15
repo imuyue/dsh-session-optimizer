@@ -1,6 +1,7 @@
+import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId, type SessionEvent, type SessionHeader, type SessionOrigin } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -8,7 +9,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import * as SqliteSessionPersistence from '../src/index.ts'
 import { SessionBackendCatalog } from '../src/catalog.ts'
 import { detachMigrationJournal, startAutomaticMigration, type MigrationHost } from '../src/migrate.ts'
-import { mountJsonl, releaseJsonlMount } from '../src/transfer.ts'
+import { findJsonlArtifact, mountJsonl, releaseJsonlMount } from '../src/transfer.ts'
 
 const bases: string[] = []
 const contexts: Context[] = []
@@ -71,7 +72,7 @@ async function settled(job: ReturnType<typeof startAutomaticMigration>): Promise
   await vi.waitFor(() => expect(job.status).not.toBe('running'), { timeout: 10_000 })
 }
 
-it('migrates the DSH visible catalog and recoverable archives, not the rest of a large provider root', async () => {
+it('migrates valid roots and subagent trees, then deletes wild sessions', async () => {
   const f = await fixture()
   const activeIds = Array.from({ length: 29 }, (_, i) => `active-${String(i + 1).padStart(2, '0')}`)
   for (const id of activeIds) {
@@ -81,13 +82,16 @@ it('migrates the DSH visible catalog and recoverable archives, not the rest of a
   // Archived histories stay eligible even if their old header no longer has cwd.
   await seed(f.jsonl.persistence, 'archived-session', undefined)
   archivedIds.add('archived-session')
-  await seed(f.jsonl.persistence, 'missing-cwd', undefined)
+  await seed(f.jsonl.persistence, 'wild-no-cwd', undefined)
   // A child of a valid main session follows its parent even though it is not a
   // sidebar root. A child whose parent is not in DSH's identity set is a wild log.
   await seed(f.jsonl.persistence, 'child-of-active', f.base, 'subagent', 'active-01')
-  await seed(f.jsonl.persistence, 'subagent-session', f.base, 'subagent', 'missing-main')
+  await seed(f.jsonl.persistence, 'grandchild-of-active', f.base, 'subagent', 'child-of-active')
+  await seed(f.jsonl.persistence, 'wild-subagent', f.base, 'subagent', 'missing-main')
   await mkdir(join(f.jsonlRoot, 'project', 'orphan-directory'), { recursive: true })
   await writeFile(join(f.jsonlRoot, 'project', 'orphan-directory', 'notes.txt'), 'not a DSH session')
+  const wildArtifacts = await Promise.all(['wild-no-cwd', 'wild-subagent'].map(id => findJsonlArtifact(f.jsonlRoot, id)))
+  expect(wildArtifacts.every(artifact => artifact !== undefined)).toBe(true)
 
   const persistence = f.jsonl.persistence
   const originalList = persistence.list.bind(persistence)
@@ -111,26 +115,35 @@ it('migrates the DSH visible catalog and recoverable archives, not the rest of a
 
   expect(job.status).toBe('completed')
   expect(job.automatic).toBe(true)
-  expect(job.progress).toMatchObject({ phase: 'converting', completed: 31, total: 31 })
-  expect(job.scanSkipped).toBe(780)
-  expect(job.report?.items.map(item => item.sourceSession).sort()).toEqual([...activeIds, 'archived-session', 'child-of-active'].sort())
-  expect(job.report?.items.filter(item => item.status === 'migrated')).toHaveLength(31)
-  for (const id of [...activeIds, 'archived-session', 'child-of-active']) {
+  expect(job.progress).toMatchObject({ phase: 'converting', completed: 32, total: 32 })
+  expect(job.scanSkipped).toBe(779)
+  expect(job.scanDeleted).toBe(2)
+  expect(job.scanDeleteFailed).toBe(0)
+  expect(job.report?.items.map(item => item.sourceSession).sort()).toEqual([...activeIds, 'archived-session', 'child-of-active', 'grandchild-of-active'].sort())
+  expect(job.report?.items.filter(item => item.status === 'migrated')).toHaveLength(32)
+  for (const id of [...activeIds, 'archived-session', 'child-of-active', 'grandchild-of-active']) {
     expect(await f.ctx.sessionPersistence.stat(SessionId(id))).toBeDefined()
     expect(await f.jsonl.persistence.stat(SessionId(id))).toBeUndefined()
   }
-  expect(await f.ctx.sessionPersistence.stat(SessionId('missing-cwd'))).toBeUndefined()
-  expect(await f.ctx.sessionPersistence.stat(SessionId('subagent-session'))).toBeUndefined()
+  expect(await f.ctx.sessionPersistence.stat(SessionId('wild-no-cwd'))).toBeUndefined()
+  expect(await f.ctx.sessionPersistence.stat(SessionId('wild-subagent'))).toBeUndefined()
+  for (const artifact of wildArtifacts) {
+    expect(existsSync(artifact!.path)).toBe(false)
+    expect(existsSync(dirname(artifact!.path))).toBe(false)
+  }
   expect(await f.ctx.sessionPersistence.stat(SessionId('orphan-directory'))).toBeUndefined()
+  expect(existsSync(join(f.jsonlRoot, 'project', 'orphan-directory', 'notes.txt'))).toBe(true)
+  expect(existsSync(join(`${f.jsonlRoot}.replaced`, job.id))).toBe(true)
 })
 
-it('keeps an existing effective SQLite copy and returns the same running job', async () => {
+it('keeps an effective SQLite copy, removes wild sessions, and returns the same running job', async () => {
   const f = await fixture()
   await seed(f.jsonl.persistence, 'already-sqlite', f.base)
   visibleIds.add('already-sqlite')
   await seed(f.ctx.sessionPersistence, 'already-sqlite', f.base)
   f.catalog.route('already-sqlite', 'sqlite')
   await f.catalog.save()
+  await seed(f.jsonl.persistence, 'wild-next-to-effective', f.base)
 
   const first = startAutomaticMigration(f.host)
   const second = startAutomaticMigration(f.host)
@@ -139,9 +152,51 @@ it('keeps an existing effective SQLite copy and returns the same running job', a
 
   expect(first.status).toBe('completed')
   expect(first.report?.items).toEqual([])
-  expect(first.scanSkipped).toBe(1)
+  expect(first.scanSkipped).toBe(2)
+  expect(first.scanDeleted).toBe(1)
+  expect(first.scanDeleteFailed).toBe(0)
   expect((await f.ctx.sessionPersistence.stat(SessionId('already-sqlite')))?.header.id).toBe('already-sqlite')
   expect(await f.jsonl.persistence.stat(SessionId('already-sqlite'))).toBeDefined()
+  expect(await f.jsonl.persistence.stat(SessionId('wild-next-to-effective'))).toBeUndefined()
+  expect(await findJsonlArtifact(f.jsonlRoot, 'wild-next-to-effective')).toBeUndefined()
+})
+
+it('keeps children of valid SQLite parents and archived subagents', async () => {
+  const f = await fixture()
+  await seed(f.ctx.sessionPersistence, 'parent-in-sqlite', f.base)
+  f.catalog.route('parent-in-sqlite', 'sqlite')
+  await f.catalog.save()
+  visibleIds.add('parent-in-sqlite')
+  await seed(f.jsonl.persistence, 'child-of-sqlite-parent', f.base, 'subagent', 'parent-in-sqlite')
+  await seed(f.jsonl.persistence, 'archived-subagent', f.base, 'subagent', 'missing-main')
+  archivedIds.add('archived-subagent')
+
+  const job = startAutomaticMigration(f.host)
+  await settled(job)
+
+  expect(job.status).toBe('completed')
+  expect(job.scanDeleted).toBe(0)
+  expect(job.scanDeleteFailed).toBe(0)
+  expect(job.report?.items.map(item => item.sourceSession).sort()).toEqual(['archived-subagent', 'child-of-sqlite-parent'])
+  for (const id of ['archived-subagent', 'child-of-sqlite-parent']) {
+    expect(await f.ctx.sessionPersistence.stat(SessionId(id))).toBeDefined()
+    expect(await f.jsonl.persistence.stat(SessionId(id))).toBeUndefined()
+  }
+})
+
+it('does not delete wild sessions when DSH reports no valid identities', async () => {
+  const f = await fixture()
+  await seed(f.jsonl.persistence, 'unowned-session', f.base)
+
+  const job = startAutomaticMigration(f.host)
+  await settled(job)
+
+  expect(job.status).toBe('completed')
+  expect(job.report?.items).toEqual([])
+  expect(job.scanSkipped).toBe(1)
+  expect(job.scanDeleted).toBe(0)
+  expect(await f.jsonl.persistence.stat(SessionId('unowned-session'))).toBeDefined()
+  expect(await findJsonlArtifact(f.jsonlRoot, 'unowned-session')).toBeDefined()
 })
 
 it('waits for the owning session to become idle before replacing the source', async () => {

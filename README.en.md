@@ -98,7 +98,9 @@ dsh-session-optimizer replaces the JSONL session store with a SQLite one, adds a
    Session catalog plus recoverable archived IDs to select existing conversations,
    then validates and migrates them in overwrite mode while preserving their ids.
    A running conversation waits for a safe idle point, the original JSONL log is
-   retained under `.replaced/`, and unrecognized orphan files are excluded.
+   retained under `.replaced/`. After identification, wild conversations that DSH
+   does not recognize are deleted automatically; archived conversations and their
+   subagent children are kept.
 
 The console's Conversion tab shows scan, wait and migration progress. The CLI remains
 available for manually managing other roots:
