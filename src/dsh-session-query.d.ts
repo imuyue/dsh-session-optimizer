@@ -18,7 +18,7 @@
 
 declare module '@deepseek-ai/dsh-session-query' {
   export class SessionQueryError extends Error {
-    constructor(message: string, code?: string)
+    constructor(message: string, code?: string, options?: ErrorOptions)
     readonly code?: string
   }
 

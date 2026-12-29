@@ -417,7 +417,7 @@ export function registerConsole(ctx: Context, config: ConsoleConfig): void {
     }
     if (config.migrations === undefined) {
       return failure(
-        'this profile runs a single backend, so there is nothing to migrate to; enable hybrid mode first',
+        'this profile runs a single backend, so there is nothing to migrate to; configure jsonlRoot (or hybrid mode) so both backends mount',
         409,
       )
     }

@@ -28,6 +28,8 @@ import {
   ensureSessionDirectory,
   fileStampWithSize,
   readHeaderSnapshot,
+  type ColdHistoryPageLines,
+  type ColdHistoryPageQuery,
   type LoadedHeader,
   type LoadedSession,
   type LogPage,
@@ -159,6 +161,15 @@ export interface StorageExecutor {
    * before the index existed would otherwise make the first search pay for it.
    */
   indexStore(path: string, settings: SqliteSettings): Promise<boolean>
+  /**
+   * Cut one cold history page on the storage thread and return raw JSON lines.
+   * `undefined` declines the fast path so the caller uses the official reader.
+   */
+  readHistoryPage?(
+    path: string,
+    settings: SqliteSettings,
+    query: ColdHistoryPageQuery,
+  ): Promise<ColdHistoryPageLines | undefined>
   close(): Promise<void>
 }
 
@@ -377,17 +388,44 @@ export const PAGED_MIN_EVENTS = 1500
 const PAGE_EVENTS = 8192
 
 /**
+ * Inline whole-log pages stay smaller: `InlineExecutor.readPage` runs SQLite and
+ * frame decoding synchronously on the main thread inside `readPage`, so a single
+ * 8192-event slice can block timers for >200ms before parsing even begins.
+ */
+const INLINE_PAGE_EVENTS = 2048
+
+/** Main-thread work budget between macrotask yields while assembling a log. */
+const ASSEMBLE_YIELD_BUDGET_MS = 16
+
+/**
  * Pages kept in flight. Two would already overlap, three leaves room for the
  * storage thread to fall behind one slow parse without stalling.
  */
 const PAGE_WINDOW = 3
 
-/** Parse one page of JSON lines into `events`, or `false` if it is not clean. */
-function parsePage(
+/**
+ * Yield to the timers phase of a fresh event-loop turn. `setImmediate` chains
+ * scheduled from check callbacks can run back-to-back in one check phase and
+ * starve interval timers; a zero-delay `setTimeout` always runs timers next.
+ */
+function yieldMacrotask(): Promise<void> {
+  return new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+}
+
+/**
+ * Parse one page of JSON lines into `events`, or `false` if it is not clean.
+ *
+ * Slices the line loop by wall-clock budget and yields to the macrotask queue:
+ * awaiting an already-resolved page promise (inline executor or prefetched
+ * worker page) otherwise resumes in a microtask, starving timers for the whole
+ * multi-second parse of a large log and tripping the WebSocket heartbeat.
+ */
+async function parsePage(
   decoder: InstanceType<typeof TextDecoder>,
   page: LogPage,
   events: SessionEvent[],
-): boolean {
+  signal?: AbortSignal,
+): Promise<boolean> {
   const before = events.length
   let lines: readonly string[]
   if (page.format === 'lines') {
@@ -403,7 +441,9 @@ function parsePage(
     }
     if (lines.length !== page.count) return false
   }
-  for (const line of lines) {
+  let sliceStart = performance.now()
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] as string
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
@@ -412,6 +452,12 @@ function parsePage(
     }
     if (parsed === null || typeof parsed !== 'object' || (parsed as { seq?: unknown }).seq !== events.length) return false
     events.push(parsed as SessionEvent)
+    if ((index & 63) === 63 && performance.now() - sliceStart >= ASSEMBLE_YIELD_BUDGET_MS) {
+      signal?.throwIfAborted()
+      await yieldMacrotask()
+      signal?.throwIfAborted()
+      sliceStart = performance.now()
+    }
   }
   // A line count that disagrees with the page means a frame was cut or a row
   // was missing: the caller has to read the log the slow way to find out which.
@@ -432,9 +478,10 @@ export async function assemblePaged(
   meta: LoadedHeader,
   readPage: (from: number, to: number) => Promise<LogPage | undefined>,
   signal: AbortSignal | undefined,
+  pageEvents: number = PAGE_EVENTS,
 ): Promise<LoadedSession | undefined> {
   const total = meta.eventCount
-  if (!Number.isSafeInteger(total) || total < 0) return undefined
+  if (!Number.isSafeInteger(total) || total < 0 || !Number.isSafeInteger(pageEvents) || pageEvents <= 0) return undefined
   signal?.throwIfAborted()
   const events: SessionEvent[] = []
   const decoder = new TextDecoder()
@@ -443,7 +490,7 @@ export async function assemblePaged(
   const push = (): void => {
     if (next >= total) return
     const from = next
-    const to = Math.min(total, from + PAGE_EVENTS)
+    const to = Math.min(total, from + pageEvents)
     next = to
     const pending = readPage(from, to)
     // Early decline/abort may leave prefetched pages unconsumed. Observing their
@@ -452,6 +499,7 @@ export async function assemblePaged(
     queue.push({ from, to, pending })
   }
   for (let index = 0; index < PAGE_WINDOW; index += 1) push()
+  let lastYield = performance.now()
   while (queue.length > 0) {
     signal?.throwIfAborted()
     const request = queue.shift()!
@@ -460,8 +508,15 @@ export async function assemblePaged(
     if (typeof page !== 'object' || page === null) return undefined
     if (page.firstSeq !== request.from || page.firstSeq !== events.length ||
       !Number.isSafeInteger(page.count) || page.count !== request.to - request.from) return undefined
-    if (!parsePage(decoder, page, events)) return undefined
+    if (!await parsePage(decoder, page, events, signal)) return undefined
     push()
+    // Every page promise may already be resolved (inline read or prefetch),
+    // which resumes in microtasks only; yield to timers by elapsed time too.
+    if (performance.now() - lastYield >= ASSEMBLE_YIELD_BUDGET_MS) {
+      await yieldMacrotask()
+      signal?.throwIfAborted()
+      lastYield = performance.now()
+    }
   }
   signal?.throwIfAborted()
   if (events.length !== total) return undefined
@@ -549,6 +604,7 @@ export class InlineExecutor implements StorageExecutor {
       // format, since a client may drive the pages itself.
       (from, to) => Promise.resolve(store.readPageBytes(from, to, 'lines')),
       signal,
+      INLINE_PAGE_EVENTS,
     )
   }
 
@@ -566,6 +622,10 @@ export class InlineExecutor implements StorageExecutor {
   /** One page of raw JSON; the Host selects the wire before posting work. */
   async readPage(path: string, settings: SqliteSettings, from: number, to: number, format: PageTransferFormat = currentPageTransferFormat()): Promise<LogPage | undefined> {
     return retryWhileHeld(path, () => this.cache.get(path, settings).readPageBytes(from, to, format))
+  }
+
+  async readHistoryPage(path: string, settings: SqliteSettings, query: ColdHistoryPageQuery): Promise<ColdHistoryPageLines | undefined> {
+    return retryWhileHeld(path, () => this.cache.get(path, settings).readHistoryPage(query))
   }
 
   async trustedLength(path: string, settings: SqliteSettings): Promise<number | undefined> {

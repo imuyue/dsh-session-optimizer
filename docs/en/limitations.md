@@ -12,17 +12,21 @@ Known edges, stated plainly. None of them is a surprise on the right workload, b
 * **A full read is not faster.** Reading every event touches the same payload the JSONL file holds, so the only saving is the redundant columns and the WAL replay (~10% in the reference measurement). The backend wins on *narrow* reads: header, page, tail, random window.
 * **In absolute terms a full read grows with the conversation.** The reference conversation (47,374 events) is 669ms; a 56,537-event conversation stored in 84 MB took 1377ms with a 312MB peak heap — about 1.0s of it decompressing 223MB of JSON and about 0.3s parsing it line by line. SQL, indexes and seal folding are not the bottleneck. Chunking keeps window reads independent of file size, but a full read still pays for the whole payload.
 * **Creating a session is slower.** A database is materialised on first write (~31 ms in the reference measurement) versus opening a file (<1 ms). Creating hundreds of short-lived conversations is cheaper on the JSONL side.
+* **Cold observation wall time is still linear.** Every projection must fold once over the complete event sequence. The `observeSession` cold fast path slices whole-log loading and state folding into timer-yielding chunks (eliminating multi-second freezes and heartbeat disconnects), but a first uncached observation still reads and folds the entire log (about 6s wall time on a 173.6k-event sample, with single main-thread stalls under ~0.4s). The savings come from subsequent history pages and windowed `readEvent` calls never re-reading the whole log, plus coalescing concurrent observations and reusing `coldObservationCacheSize`.
 
 ## Memory
 
 * The frame cache holds up to 8 MiB of decompressed chunks per process.
-* A whole-conversation read materialises every decoded event in memory, exactly like the official backend; a 47k-event conversation needs a few hundred MB of transient objects.
+* A whole-conversation read materialises every decoded event in memory, exactly like the official backend; a 47k-event conversation needs a few hundred MB of transient objects (~1GB of heap for a measured 173.6k-event conversation).
+* Unpinned cold snapshots retained by `coldObservationCacheSize` (default 2) each hold a full decoded event array (comparable in size to one whole-log read), which is why the default bound is 2 rather than dozens. Entries still pinned by active leases can temporarily exceed that bound, but they are dropped immediately on `session/created` (the session turning live) or on a `revision` change, so a cold event array is never retained alongside the live session log. Setting it to `0` disables retention after release at the cost of a fresh whole-log read on every cold `observeSession`.
+* The compact cold-page cut index is cached per storage connection: 9 bytes per event (kind + `groupStart`), bounded to 4096 chunk entries, cleared whenever the file stamp changes, and freed when the connection closes; it never retains decoded event objects.
 * `preparedSessionCacheSize` (default 5) keep-alive handles each hold their prepared statements and header.
 
 ## Correctness boundaries
 
 * **Torn tails are truncated, never repaired.** If the tail rows fail validation (sequence gap, JSON parse error, redundant column mismatch), the read path serves the valid prefix and the write path deletes the rest. The bytes are gone from the store — by design, and a warning is logged.
 * **The seal is a trust marker, not a repair tool.** A stale or invalid seal forces a full row-by-row decode; nothing is silently skipped.
+* **Cold window wrappers are read-only fast paths and fall back to official code.** Windowed `readEvent` and storage-side cold pages never truncate, repair, or write the store and never delete provider session files. A stale or missing seal, row-count mismatch, pending writes, an unclosed final turn, a torn tail, non-`current` format status, a JSONL location, a subagent or cwd-less session, invalid parameters, or any unexpected wrapper exception delegates to the original official method (cold pages may then pay for one official full read and validation inside the observation). Enabling `coldWindowReads` never bypasses torn-tail refusal, unknown-event-type refusal, or official address validation.
 * **One writer per session.** The lease is `flock`-based; a second host process opening the same session for writing gets `SessionAlreadyOwnedError`. There is no multi-writer mode.
 * **The last write window is at risk.** `append` may sit in the 200 ms coalescing window; only `flush()` (or process shutdown through DSH) makes it durable.
 * **Format version 4 only.** Sessions written by an older contract version are refused with an explicit error rather than upgraded in place.
@@ -42,7 +46,7 @@ Known edges, stated plainly. None of them is a surprise on the right workload, b
 
 ## Hybrid mode and conversion
 
-* Hybrid mode shares one `sessionPersistence` slot, so the official JSONL entry must stay mounted but `disabled: true`. Two *active* backends cannot coexist.
+* Dual-backend routing (including the non-migrating mode when `hybrid: false`) shares the single `sessionPersistence` slot, so the official JSONL entry must stay mounted but `disabled: true`. The two providers run concurrently inside their own isolated scopes with the router forwarding by ownership, but two *active service registrations* cannot compete for the root context's slot.
 * Conversion between backends requires a `cwd` the target host can express as an absolute path (`C:\APP\x` ↔ `/mnt/c/APP/x`, UNC ↔ `//server/share`). A path that cannot be expressed is a refusal, not a silent rewrite.
 * Override mode moves the original log into `<sourceRoot>.replaced/<migrationId>/`; that directory is the only copy of the pre-conversion bytes and must be kept until the export has been verified.
 

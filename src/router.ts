@@ -31,6 +31,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
+  SessionAlreadyExistsError,
   SessionPersistence,
   SessionPersistenceNotFoundError,
   type SessionAccess,
@@ -137,8 +138,21 @@ export class HybridSessionPersistence extends SessionPersistence {
     options?: SessionPersistenceCreateOptions,
   ): Promise<SessionHandle> {
     const id = header.id
-    const requested = this.catalog.backendOf(id) ?? this.config.newSessionBackend
+    const routed = this.catalog.backendOf(id)
+    const requested = routed ?? this.config.newSessionBackend
     const backend = this.backend(requested)
+    // Switching the new-session format must never mint a second copy of an id
+    // the other backend already stores (an unrouted JSONL or SQLite session).
+    if (routed === undefined) {
+      for (const otherId of this.config.preference) {
+        if (otherId === requested) continue
+        const other = this.backends.get(otherId)
+        if (other === undefined) continue
+        if (await lookUp(other, id, options?.signal === undefined ? undefined : { signal: options.signal }) !== undefined) {
+          throw new SessionAlreadyExistsError(id)
+        }
+      }
+    }
     // The route is recorded only after the backend accepted the create: a route
     // pointing at a session that does not exist would send later reads nowhere.
     const handle = await backend.persistence.create(header, options)

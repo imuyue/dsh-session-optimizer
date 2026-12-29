@@ -17,11 +17,24 @@ The plugin is configured through its Cordis entry in `profile/cordis.patch.yml`.
 | `preparedSessionCacheSize` | `5` | open handles kept in the executor LRU |
 | `warmupSessions` | `5` | sessions preloaded after mount; `0` disables warmup |
 | `storageThread` | `worker` | `worker` moves SQLite calls off the host thread; `inline` is for tests |
-| `hybrid` | `false` | run SQLite and JSONL behind one routing table |
-| `jsonlRoot` | `''` | JSONL root used by hybrid mode and the converter |
+| `hybrid` | `false` | whether existing JSONL sessions are migrated automatically; never controls whether Settings can switch the new-session format |
+| `jsonlRoot` | `''` | JSONL root used by the dual-backend router and converter; in the standard layout an empty value auto-detects a sibling `sessions` directory |
 | `stateDirectory` | `''` | where the routing table, preferences and latency journal live; default `dirname(root)/session-backends` |
-| `newSessionBackend` | `sqlite` | which backend receives new sessions in hybrid mode |
+| `newSessionBackend` | `sqlite` | initial backend for new sessions under dual-backend routing (switchable in the console) |
 | `ownSearch` | `false` | serve search from the database's own FTS5 index instead of the official query package |
+| `coldWindowReads` | `true` | windowed `readEvent`, storage-side cold history pages, and coalesced cold observation for huge cold sessions; falls back to official code whenever inapplicable |
+| `coldWindowMinEvents` | `4096` | minimum stored event count for cold history pages and coalesced cold observation; shorter logs use the official path |
+| `coldObservationCacheSize` | `2` | maximum unpinned cold observations retained (LRU) by the coalescing observer; `0` retains none once leases release |
+
+## Cold windowed reads and cold observation on large logs
+
+With `coldWindowReads: true` (default), the plugin wraps three official host methods inside scoped Cordis effects whenever those services exist; unloading the plugin, replacing the services, or setting `coldWindowReads: false` restores the original methods. Every wrapper is a read-only fast path that changes neither stored data nor error taxonomy or cancellation semantics: on any anomaly, unexpected shape, or decline condition it delegates to the captured official method with its original receiver.
+
+* **`sessionQuery.readEvent`** — for a cold session (absent from `ctx.sessions`) whose `stat` reports `location.kind === 'sqlite'` and `formatStatus === 'current'`, when the context window does not reach the stored end, the wrapper calls only `handle.read(startSeq, length)` for `[seq - before, seq + after]` and builds snapshots with the official `snapshotSessionEvent`. Windows touching the stored end (where in-memory interrupted-turn closers may live) or missing seqs near the end delegate to official code. A seq provably far past the end (`seq - eventCount >= 1024`) throws `SESSION_QUERY_EVENT_NOT_FOUND` immediately instead of loading and deep-cloning the entire log for a miss. Live sessions slice `snapshotEvents(from, to)`. Invalid `before`/`after` values still go through the official `_readWindow` validator and fail with `SESSION_QUERY_INVALID_WINDOW`.
+* **`historyController.events` (`page` and `events` Remote)** — only for `address.kind === 'session'` on a non-live session whose request passes local pre-validation with the exact `resolveHistoryRequest` rules, pages are cut by `readHistoryPage` inside the storage executor (on the worker thread by default with `storageThread: 'worker'`) following official `paginate` cut rules, returning only the final page's raw JSON lines for the main thread to `JSON.parse`, rather than shipping tens of thousands of parsed event objects across the worker boundary. The storage side requires a valid seal (`sliceIsTrusted()`), `ready` import state, stored row count equal to `session.event_count`, no pending writes, `cwd` present, `origin !== 'subagent'`, a last turn boundary that is not an unclosed `turn/start`, and at least `coldWindowMinEvents` events; the cut is located over a compact file-stamp-keyed index (1 byte kind + 8 bytes group start per event) and returned lines are checked for contiguous `seq`. Any mismatch (including a torn tail changing row counts) falls back to the official observation path, which owns `session/not-found`, `gateway/bad-request`, `session/agent-busy`, and closers.
+* **`sessionQuery.observeSession`** — for cold SQLite `current` sessions with `eventCount >= coldWindowMinEvents`, concurrent `sessionData.open` calls are coalesced per `revision` (at most one in-flight load per revision). Projection state cells are pre-folded in ~20ms time slices with `setTimeout(0)` macrotask yields between slices, then official `getProjections` runs in batches to compute views and validate schemas, producing exactly the official synchronous fold result. Unpinned preparations are kept in a small LRU bounded by `coldObservationCacheSize`, invalidated on `revision` or `persistenceIdentity` change, and removed immediately on `session/created` so a cold event array is never retained alongside its live `Session`; leases count references through `retain` / `[Symbol.dispose]`.
+
+Finally, whole-log paged assembly (`assemblePaged` / `loadSessionPaged`) no longer relies solely on `await`ing page promises: when `InlineExecutor` or prefetched pages resolve immediately, a pure microtask chain can run for seconds without yielding to the event loop, starving the WebSocket heartbeat timers (2s interval; ~4s without activity terminates the socket and a reconnecting `follow` resets the history window). Both line parsing and the page loop now yield to the timers phase via `setTimeout(0)` after a ~16ms budget, and `InlineExecutor` whole-log reads use 2048-event pages (worker pages remain 8192 events), keeping single main-thread stalls down to tens of milliseconds.
 
 ## Patch file
 
@@ -52,7 +65,7 @@ misconfigured root. Archived sessions remain eligible even without `cwd`.
         jsonlRoot: !!js dshHomePath('sessions')
 ```
 
-While `hybrid: false` the plugin owns the whole backend. With `hybrid: true` the official entry must stay mounted but disabled, because `HybridSessionPersistence` occupies the same single service slot and reads the JSONL side through the official provider.
+Automatic migration is controlled solely by `hybrid` and is decoupled from "which format new conversations use". With `hybrid: true` the plugin automatically migrates eligible existing JSONL conversations into SQLite; this requires an explicit `jsonlRoot`, and the official `session-persistence-jsonl` entry must stay mounted but `disabled: true` (`HybridSessionPersistence` occupies the single `sessionPersistence` slot while the plugin mounts the official provider inside an isolated scope to read and write the JSONL side). `hybrid: false` (the default) **only turns automatic migration off; it no longer locks new conversations to SQLite**: whenever `jsonlRoot` is explicitly configured, or the standard default layout is present (the SQLite root is named `sessions-sqlite` and a sibling `sessions` directory exists — which also matches a 0.1.32 patch that set only `root`), the plugin mounts both SQLite and the official JSONL provider behind the router, and both format cards in Settings can be clicked to switch at any time. Existing conversations (including not-yet-migrated JSONL logs) stay on their original backend and remain listed, readable, and appendable; switching changes only where future sessions are created and never starts a background move. Only a custom SQLite directory with no sibling `sessions` and no configured `jsonlRoot` (or a missing official JSONL provider package) falls back to a pure SQLite standalone mount, and only then is the other card disabled.
 
 ## Console preferences
 
@@ -64,7 +77,7 @@ The console writes `<stateDirectory>/console-settings.json`:
 
 | key | effect |
 | --- | --- |
-| `format` | backend that receives new sessions; takes effect immediately, the other card is disabled when only one backend is mounted |
+| `format` | backend that receives new sessions; takes effect immediately; with both backends mounted either card can be selected at any time, and the other card is disabled only under a pure SQLite standalone mount |
 | `stabilityFixes` | maps to `seal`; turning it off stops new seals (`SessionDatabase.retune` applies it to a cached handle) |
 | `language` | console language only (`client/i18n.ts`); never changes stored data |
 

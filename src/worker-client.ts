@@ -18,7 +18,7 @@ import { workerRuntimeExecArgv } from './worker-runtime.ts'
 
 import type { SessionHeader, SessionEvent } from '@deepseek-ai/dsh-session'
 
-import type { LoadedHeader, LoadedSession, LogPage, SqliteSettings } from './database.ts'
+import type { ColdHistoryPageLines, ColdHistoryPageQuery, LoadedHeader, LoadedSession, LogPage, SqliteSettings } from './database.ts'
 import { fromWireError, toWireError, type WireRequest, type WireResponse } from './rpc.ts'
 import { PAGED_MIN_EVENTS, assemblePaged, type HeaderBatchEntry, type StorageExecutor } from './executor.ts'
 import type { SearchHitRow } from './database.ts'
@@ -69,7 +69,7 @@ function workerSource(): { url: URL; execArgv: string[] } {
 /**
  * Operations that can be replayed after a crash without changing the outcome.
  */
-const RETRYABLE = new Set(['loadSession', 'loadHeader', 'trustedLength', 'storedEventCount', 'sizeBytes', 'ensureDirectory', 'findDatabase', 'pagedHeader', 'readPage', 'searchStore', 'indexStore'])
+const RETRYABLE = new Set(['loadSession', 'loadHeader', 'trustedLength', 'storedEventCount', 'sizeBytes', 'ensureDirectory', 'findDatabase', 'pagedHeader', 'readPage', 'readHistoryPage', 'searchStore', 'indexStore'])
 
 export class WorkerExecutor implements StorageExecutor {
   private worker: Worker | undefined
@@ -205,6 +205,14 @@ export class WorkerExecutor implements StorageExecutor {
 
   pagedHeader(path: string, settings: SqliteSettings): Promise<LoadedHeader | undefined> {
     return this.call<LoadedHeader | undefined>('pagedHeader', [path, settings])
+  }
+
+  readHistoryPage(
+    path: string,
+    settings: SqliteSettings,
+    query: ColdHistoryPageQuery,
+  ): Promise<ColdHistoryPageLines | undefined> {
+    return this.call<ColdHistoryPageLines | undefined>('readHistoryPage', [path, settings, query])
   }
 
   readPage(

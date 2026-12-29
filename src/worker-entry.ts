@@ -13,7 +13,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { ensureSessionDirectory } from './database.ts'
 import { InlineExecutor } from './executor.ts'
 import { toWireError, type WireRequest, type WireResponse } from './rpc.ts'
-import type { SqliteSettings } from './database.ts'
+import type { ColdHistoryPageQuery, SqliteSettings } from './database.ts'
 import type { PageTransferFormat } from './page-transfer.ts'
 import { findDatabasePath } from './storage.ts'
 
@@ -90,6 +90,8 @@ const handlers: Record<string, Handler> = {
     executor.pagedHeader(path, settings),
   readPage: (path: string, settings: SqliteSettings, from: number, to: number, format: PageTransferFormat = 'bytes') =>
     executor.readPage(path, settings, from, to, format),
+  readHistoryPage: (path: string, settings: SqliteSettings, query: ColdHistoryPageQuery) =>
+    executor.readHistoryPage(path, settings, query),
   close: () => executor.close(),
 }
 

@@ -127,3 +127,23 @@ it('places stability inside optional optimizations, restores format descriptions
   expect(onPatch).toHaveBeenCalledWith({ language: 'en' })
   expect(Object.keys(text.nav)).toEqual(['overview', 'transfer', 'metrics', 'settings'])
 })
+
+it('keeps both storage format cards clickable whether SQLite or JSONL is active', async () => {
+  const text = textOf('zh')
+  for (const active of ['sqlite', 'jsonl'] as const) {
+    const onPatch = vi.fn(async () => undefined)
+    const tree = SettingsTab({
+      text,
+      answer: { preferences: { language: 'zh', stabilityFixes: true, format: active }, formats: ['sqlite', 'jsonl'] },
+      onPatch,
+      onCheckUpdate: async () => ({ state: 'up-to-date' as const, current: '0.1.33', latest: '0.1.33' }),
+    })
+    const cards = nodes(tree).filter(n => n.type === 'button' && String(n.props.className).includes('dshsql-format-option'))
+    expect(cards).toHaveLength(2)
+    expect(cards.map(card => card.props.disabled)).toEqual([false, false])
+    const target = active === 'sqlite' ? cards[1]! : cards[0]!
+    ;(target.props.onClick as () => void)()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(onPatch).toHaveBeenCalledWith({ format: active === 'sqlite' ? 'jsonl' : 'sqlite' })
+  }
+})

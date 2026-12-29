@@ -16,6 +16,7 @@ import { dirname } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { zstdDecompressSync } from 'node:zlib'
 import {
+  isAppendSurfaceEvent,
   KNOWN_SESSION_EVENT_TYPES,
   SESSION_FORMAT_VERSION,
   type SessionEvent,
@@ -743,6 +744,42 @@ export interface SearchHitRow {
   readonly text: string
 }
 
+/** Window fields of one cold history page query (`paginate` rules). */
+export interface ColdHistoryPageQuery {
+  readonly beforeSeq?: number | undefined
+  readonly throughSeq?: number | undefined
+  readonly maxMessages: number
+  /** Optional lower bound on stored event count for serving this cold page. */
+  readonly minEvents?: number | undefined
+  readonly turnWindow?: {
+    readonly minMessages: number
+    readonly minTurns: number
+  } | undefined
+}
+
+/** Raw JSON lines of one cold history page, decoded once by the caller. */
+export interface ColdHistoryPageLines {
+  readonly headerId: string
+  readonly cursor: number
+  readonly hasMore: boolean
+  readonly firstSeq: number
+  readonly lines: readonly string[]
+}
+
+const PAGE_SCAN_LINES = 8192
+const TAIL_BALANCE_LINES = 4096
+const SCAN_META_MAX_CHUNKS = 4096
+
+const KIND_TURN_START = 1
+const KIND_APPEND_MESSAGE = 2
+const KIND_TURN_END = 3
+
+interface SliceScanMeta {
+  readonly firstSeq: number
+  readonly kind: Uint8Array
+  readonly groupStart: Float64Array
+}
+
 export class SessionDatabase {
   /**
    * Layout version this connection's open moved the file from, or `undefined`
@@ -954,6 +991,9 @@ export class SessionDatabase {
   close(): void {
     this.frames.deletePrefix(this.framePrefix)
     this.statements.clear()
+    this.scanMetaChunks.clear()
+    this.scanMetaTail = undefined
+    this.scanMetaStamp = undefined
     this.db.close()
   }
 
@@ -2386,6 +2426,271 @@ export class SessionDatabase {
    */
   storedEventCount(): number {
     return this.countEvents()
+  }
+
+  private scanMetaStamp: string | undefined
+  private readonly scanMetaChunks = new Map<number, SliceScanMeta>()
+  private scanMetaTail: SliceScanMeta | undefined
+
+  /**
+   * One cold history page as raw JSON lines, scanned and cut entirely on the
+   * storage thread.
+   *
+   * Uses the exact official `paginate` cut rules over `[0, end)` over a compact
+   * per-event kind/cut metadata index (a few bytes per event, bounded and kept
+   * only while the store file stamp is unchanged) and returns the stored JSON
+   * strings of `[cut, end)` without freezing or cloning event objects. Returns
+   * `undefined` when the store cannot prove the answer fast (no matching seal,
+   * unfinished import, open final turn needing closers, or a cut past the log
+   * end), so the caller can fall back to the official path.
+   */
+  readHistoryPage(query: ColdHistoryPageQuery): ColdHistoryPageLines | undefined {
+    if (!Number.isSafeInteger(query.maxMessages) || query.maxMessages <= 0) return undefined
+    if (query.throughSeq !== undefined
+      && (!Number.isSafeInteger(query.throughSeq) || query.throughSeq < -1 || Object.is(query.throughSeq, -0))) return undefined
+    if (query.beforeSeq !== undefined
+      && (!Number.isSafeInteger(query.beforeSeq) || query.beforeSeq < 0 || Object.is(query.beforeSeq, -0))) return undefined
+    const turnWindow = query.turnWindow
+    if (turnWindow !== undefined) {
+      if (!Number.isSafeInteger(turnWindow.minMessages) || turnWindow.minMessages <= 0
+        || turnWindow.minMessages > query.maxMessages
+        || !Number.isSafeInteger(turnWindow.minTurns) || turnWindow.minTurns <= 0) return undefined
+    }
+    this.db.exec('BEGIN')
+    try {
+      const loaded = this.loadHeader()
+      if (loaded === undefined || loaded.state !== 'ready') return undefined
+      // Subagent or address-less sessions carry official validation on the
+      // controller's observation path; let them take it.
+      if (loaded.header.cwd === undefined || loaded.header.origin === 'subagent') return undefined
+      const total = this.countEvents()
+      if (total !== loaded.eventCount || total <= 0 || !this.sliceIsTrusted()) return undefined
+      if (query.minEvents !== undefined && total < query.minEvents) return undefined
+      const sealedEnd = this.sealedRows().end
+
+      // `openTurnClosers` is non-empty only when the last turn boundary is
+      // `turn/start`. Find the latest turn boundary from compact kinds.
+      let boundary: 'start' | 'end' | undefined
+      let tailPos = total
+      while (tailPos > 0 && boundary === undefined) {
+        const from = Math.max(0, tailPos - TAIL_BALANCE_LINES)
+        const metas = this.scanMetasInRange(sealedEnd, total, from, tailPos)
+        if (metas === undefined) return undefined
+        for (let m = metas.length - 1; m >= 0 && boundary === undefined; m -= 1) {
+          const meta = metas[m] as SliceScanMeta
+          for (let j = meta.kind.length - 1; j >= 0; j -= 1) {
+            const seq = meta.firstSeq + j
+            if (seq < from || seq >= tailPos) continue
+            const k = meta.kind[j]
+            if (k === KIND_TURN_END) { boundary = 'end'; break }
+            if (k === KIND_TURN_START) { boundary = 'start'; break }
+          }
+        }
+        tailPos = from
+      }
+      if (boundary === 'start') return undefined
+
+      const observationCursor = total - 1
+      const cursor = query.throughSeq === undefined
+        ? observationCursor
+        : query.throughSeq === -1 ? -1 : query.throughSeq
+      if (cursor > observationCursor) return undefined
+      const end = Math.min(cursor + 1, query.beforeSeq ?? cursor + 1)
+
+      let count = 0
+      let turns = 0
+      let cut = 0
+      let found = false
+      let position = end
+      while (position > 0 && !found) {
+        const from = Math.max(0, position - PAGE_SCAN_LINES)
+        const metas = this.scanMetasInRange(sealedEnd, total, from, position)
+        if (metas === undefined) return undefined
+        for (let m = metas.length - 1; m >= 0 && !found; m -= 1) {
+          const meta = metas[m] as SliceScanMeta
+          for (let j = meta.kind.length - 1; j >= 0; j -= 1) {
+            const seq = meta.firstSeq + j
+            if (seq < from || seq >= position) continue
+            const kind = meta.kind[j]
+            if (turnWindow !== undefined && kind === KIND_TURN_START) {
+              turns += 1
+              if (count >= turnWindow.minMessages && turns >= turnWindow.minTurns) {
+                cut = seq
+                found = true
+                break
+              }
+            }
+            if (kind !== KIND_APPEND_MESSAGE) continue
+            count += 1
+            if (count >= query.maxMessages) {
+              cut = meta.groupStart[j] as number
+              found = true
+              break
+            }
+          }
+        }
+        position = from
+      }
+      if (!found) cut = 0
+      cut = Math.max(0, Math.min(cut, end))
+      const pageLines = this.sliceTrustedLines(cut, end)
+      if (pageLines.length !== end - cut) return undefined
+      return {
+        headerId: loaded.header.id,
+        cursor,
+        hasMore: cut > 0,
+        firstSeq: cut,
+        lines: pageLines,
+      }
+    } finally {
+      try {
+        this.db.exec('COMMIT')
+      } catch {
+        // A read that failed half way has nothing to roll back.
+      }
+    }
+  }
+
+  /** Compact scan metadata covering `[from, to)` in ascending seq order. */
+  private scanMetasInRange(sealedEnd: number, total: number, from: number, to: number): SliceScanMeta[] | undefined {
+    if (from >= to) return []
+    const stamp = fileStamp(this.path)
+    if (this.scanMetaStamp !== stamp) {
+      this.scanMetaChunks.clear()
+      this.scanMetaTail = undefined
+      this.scanMetaStamp = stamp
+    }
+    const out: SliceScanMeta[] = []
+    if (from < sealedEnd && this.chunks) {
+      const anchor = this.statement(
+        'SELECT first_seq FROM event_chunk WHERE first_seq <= ? ORDER BY first_seq DESC LIMIT 1',
+      ).get(from) as { first_seq: unknown } | undefined
+      const lower = anchor === undefined ? from : Number(anchor.first_seq)
+      const rows = this.statement(
+        'SELECT first_seq, event_count FROM event_chunk WHERE first_seq >= ? AND first_seq < ? ORDER BY first_seq',
+      ).all(lower, Math.min(to, sealedEnd)) as unknown as Array<{ first_seq: unknown; event_count: unknown }>
+      for (const row of rows) {
+        const firstSeq = Number(row.first_seq)
+        const eventCount = Number(row.event_count)
+        let meta = this.scanMetaChunks.get(firstSeq)
+        if (meta === undefined || meta.kind.length !== eventCount) {
+          const full = this.statement(
+            'SELECT first_seq, event_count, raw_bytes, payload FROM event_chunk WHERE first_seq = ?',
+          ).get(firstSeq) as { first_seq: unknown; event_count: unknown; raw_bytes: unknown; payload: unknown } | undefined
+          if (full === undefined) return undefined
+          const built = this.buildSliceMeta(
+            firstSeq,
+            eventCount,
+            this.frameLines(firstSeq, eventCount, full.payload as Uint8Array, Number(full.raw_bytes), false),
+          )
+          if (built === undefined) return undefined
+          meta = built
+          if (this.scanMetaChunks.size >= SCAN_META_MAX_CHUNKS) {
+            const oldest = this.scanMetaChunks.keys().next().value
+            if (oldest !== undefined) this.scanMetaChunks.delete(oldest)
+          }
+          this.scanMetaChunks.set(firstSeq, meta)
+        }
+        out.push(meta)
+      }
+    }
+    if (to > sealedEnd) {
+      if (this.scanMetaTail === undefined) {
+        const rows = this.statement(
+          'SELECT event_json FROM session_event WHERE seq >= ? AND seq < ? ORDER BY seq',
+        ).all(sealedEnd, total) as unknown as Array<{ event_json: unknown }>
+        const lines = rows.map(row => String(row.event_json))
+        const built = this.buildSliceMeta(sealedEnd, lines.length, lines)
+        if (built === undefined) return undefined
+        this.scanMetaTail = built
+      }
+      out.push(this.scanMetaTail)
+    }
+    // Prove contiguous coverage of the range: chunks must chain without holes.
+    let expected = from
+    for (const meta of out) {
+      const start = Math.max(expected, meta.firstSeq)
+      const endAt = meta.firstSeq + meta.kind.length
+      if (start >= endAt || meta.firstSeq > expected) return undefined
+      expected = Math.max(expected, endAt)
+    }
+    return expected >= to ? out : undefined
+  }
+
+  /** Build the tiny `kind` + `groupStart` summary of one event sequence slice. */
+  private buildSliceMeta(firstSeq: number, count: number, lines: readonly string[]): SliceScanMeta | undefined {
+    if (lines.length !== count) return undefined
+    const kind = new Uint8Array(count)
+    const groupStart = new Float64Array(count)
+    for (let index = 0; index < count; index += 1) {
+      const line = lines[index] as string
+      groupStart[index] = firstSeq + index
+      if (!line.includes('turn/') && !line.includes('/message')) continue
+      let event: SessionEvent
+      try {
+        event = JSON.parse(line) as SessionEvent
+      } catch {
+        return undefined
+      }
+      if (event.seq !== firstSeq + index) return undefined
+      if (event.type === 'turn/start') kind[index] = KIND_TURN_START
+      else if (event.type === 'turn/end') kind[index] = KIND_TURN_END
+      else if ((event.type === 'user/message' || event.type === 'assistant/message') && isAppendSurfaceEvent(event)) {
+        kind[index] = KIND_APPEND_MESSAGE
+        const sources = event.sourceEventSeqs
+        if (sources !== undefined) {
+          for (const source of sources) {
+            if (source < groupStart[index]!) groupStart[index] = source
+          }
+        }
+      }
+    }
+    return { firstSeq, kind, groupStart }
+  }
+
+  /** Raw JSON strings in `[from, to)`, read only under a trusted seal. */
+  private sliceTrustedLines(from: number, to: number): string[] {
+    const lines: string[] = []
+    if (from >= to) return lines
+    const sealedEnd = this.sealedRows().end
+    if (from < sealedEnd) {
+      const anchor = this.statement(
+        'SELECT first_seq FROM event_chunk WHERE first_seq <= ? ORDER BY first_seq DESC LIMIT 1',
+      ).get(from) as { first_seq: unknown } | undefined
+      const lower = anchor === undefined ? from : Number(anchor.first_seq)
+      for (const chunk of this.statement(
+        `SELECT first_seq, event_count, raw_bytes, payload
+           FROM event_chunk
+          WHERE first_seq >= ? AND first_seq < ?
+          ORDER BY first_seq`,
+      ).all(lower, Math.min(to, sealedEnd)) as unknown as Array<{
+        first_seq: unknown
+        event_count: unknown
+        raw_bytes: unknown
+        payload: unknown
+      }>) {
+        const firstSeq = Number(chunk.first_seq)
+        const eventCount = Number(chunk.event_count)
+        const frame = this.frameLines(
+          firstSeq,
+          eventCount,
+          chunk.payload as Uint8Array,
+          Number(chunk.raw_bytes),
+        )
+        const lo = Math.max(0, from - firstSeq)
+        const hi = Math.min(eventCount, to - firstSeq)
+        for (let index = lo; index < hi; index += 1) lines.push(frame[index] as string)
+      }
+    }
+    if (to > sealedEnd) {
+      const lo = Math.max(from, sealedEnd)
+      for (const row of this.statement(
+        'SELECT event_json FROM session_event WHERE seq >= ? AND seq < ? ORDER BY seq',
+      ).iterate(lo, to) as Iterable<{ event_json: unknown }>) {
+        lines.push(String(row.event_json))
+      }
+    }
+    return lines
   }
 
   /**

@@ -15,7 +15,8 @@
  * @module dsh-session-optimizer/index
  */
 
-import { dirname, join, resolve } from 'node:path'
+import { statSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import {
   type SessionEvent,
@@ -44,7 +45,7 @@ import {
 import z from '@deepseek-ai/schemastery'
 import { pluginAbout } from './about.ts'
 import { SessionBackendCatalog, type SessionBackendId } from './catalog.ts'
-import { type LoadedHeader, type LoadedSession, type SqliteSettings } from './database.ts'
+import { type ColdHistoryPageLines, type ColdHistoryPageQuery, type LoadedHeader, type LoadedSession, type SqliteSettings } from './database.ts'
 import { recordDiagnostic } from './diagnostics.ts'
 import { registerConsole, type ConsoleConfig } from './console.ts'
 import { claimSessionPersistence } from './service-claim.ts'
@@ -78,6 +79,7 @@ import {
 } from './storage.ts'
 import { WorkerExecutor } from './worker-client.ts'
 import { warmRecentSessions, type WarmupReport } from './warmup.ts'
+import { installSessionReadWindows, type SessionReadWindowOptions } from './session-read-window.ts'
 
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal === undefined) return promise
@@ -137,9 +139,10 @@ export interface Config {
   preparedSessionCacheSize: number
   storageThread: 'worker' | 'inline'
   /**
-   * JSONL root offered to the console as the default export/import side. Leave
-   * empty when the profile does not keep one: the console then asks the operator
-   * for a path instead of guessing.
+   * JSONL root for the dual-backend router, conversion console, and default
+   * export/import side. Empty auto-detects `<dirname(root)>/sessions` when
+   * `<root>` is a standard `sessions-sqlite` directory with that sibling present;
+   * otherwise the console asks the operator for a path.
    */
   jsonlRoot: string
   /**
@@ -149,9 +152,11 @@ export interface Config {
    */
   stateDirectory: string
   /**
-   * Mount the official JSONL provider alongside this backend and route each
-   * session to whichever one holds it. Off by default: a profile that only wants
-   * SQLite should not depend on the JSONL package being installed.
+   * Automatically migrate eligible existing JSONL sessions into SQLite (needs
+   * `jsonlRoot`). `false` (default) disables automatic migration only: where a
+   * JSONL provider is available (`jsonlRoot` or a standard sibling `sessions`
+   * directory) both backends still mount behind the router so Settings can
+   * switch new-session format in either direction.
    */
   hybrid: boolean
   /** Backend that receives a session nobody has routed yet. */
@@ -172,6 +177,22 @@ export interface Config {
    * the released plugin from the profile, because the service has one owner.
    */
   ownSearch: boolean
+  /**
+   * Read cold SQLite history pages and referenced events through bounded
+   * windows instead of materializing the whole log, and coalesce cold
+   * observations with time-sliced projection folds.
+   */
+  coldWindowReads?: boolean
+  /**
+   * Minimum stored event count for windowed cold history pages and coalesced
+   * cold observations; smaller logs use the official observation path.
+   */
+  coldWindowMinEvents?: number
+  /**
+   * Maximum unpinned cold observations retained for reuse by the coalescing
+   * observation wrapper (`0` retains none after leases release).
+   */
+  coldObservationCacheSize?: number
 }
 
 export const Config: z<Config> = z.object({
@@ -190,6 +211,9 @@ export const Config: z<Config> = z.object({
   newSessionBackend: z.union([z.const('sqlite'), z.const('jsonl')]).default('sqlite'),
   warmupSessions: z.natural().min(0).default(DEFAULT_WARMUP_SESSIONS),
   ownSearch: z.boolean().default(false),
+  coldWindowReads: z.boolean().default(true),
+  coldWindowMinEvents: z.natural().min(1).default(4096),
+  coldObservationCacheSize: z.natural().min(0).max(8).default(2),
 })
 
 /**
@@ -942,6 +966,49 @@ export class SqliteSessionPersistence extends SessionPersistence {
     })
   }
 
+  private readonly coldPagePaths = new Map<string, string>()
+
+  /**
+   * Cut one cold history page inside the storage executor and return its raw
+   * JSON lines, or `undefined` when the store cannot prove the fast answer (the
+   * caller then falls back to the official observation path).
+   */
+  async readColdHistoryPage(
+    id: SessionId,
+    query: ColdHistoryPageQuery,
+    signal?: AbortSignal,
+  ): Promise<ColdHistoryPageLines | undefined> {
+    signal?.throwIfAborted()
+    const readPage = this.executor.readHistoryPage?.bind(this.executor)
+    if (readPage === undefined) return undefined
+    if (this.hasPendingSession(id) || this.tracker.pendingOf(id) !== undefined) return undefined
+    let path = this.coldPagePaths.get(id)
+    if (path === undefined) {
+      path = await this.executor.findDatabase(this.root, id)
+      if (path === undefined) return undefined
+      if (this.coldPagePaths.size >= 512) {
+        const oldest = this.coldPagePaths.keys().next().value
+        if (oldest !== undefined) this.coldPagePaths.delete(oldest)
+      }
+      this.coldPagePaths.set(id, path)
+    }
+    signal?.throwIfAborted()
+    try {
+      const page = await readPage(path, this.settings, query)
+      if (page === undefined) return undefined
+      if (page.headerId !== id) {
+        this.coldPagePaths.delete(id)
+        return undefined
+      }
+      return page
+    } catch (error) {
+      // Drop a cached location on failure (a file could have moved or been removed);
+      // the caller falls back to the official reader either way.
+      this.coldPagePaths.delete(id)
+      throw error
+    }
+  }
+
   hasPendingSession(id: SessionId): boolean {
     return this.tracker.hasPending(id)
   }
@@ -957,16 +1024,64 @@ export class SqliteSessionPersistence extends SessionPersistence {
   }
 }
 
+async function jsonlProviderAvailable(): Promise<boolean> {
+  try {
+    await import('@deepseek-ai/dsh-session-persistence-jsonl')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve which mount serves `sessionPersistence`.
+ *
+ * `hybrid` decides whether JSONL conversations are automatically migrated to
+ * SQLite, never whether the operator may choose JSONL for new conversations.
+ * Profiles configured only with `root` (the 0.1.32 bundle patch, or an explicit
+ * `hybrid: false`) at the standard `<home>/sessions-sqlite` path with an existing
+ * sibling `<home>/sessions` directory still mount both backends behind the
+ * router so Settings can switch formats in either direction — without moving a
+ * single stored session on its own. Custom standalone roots with no JSONL
+ * directory configured keep the pure SQLite mount.
+ */
+async function resolveDualMountConfig(config: Config): Promise<Config | undefined> {
+  if (config.hybrid || config.jsonlRoot !== '') return config
+  const sqliteRoot = resolve(config.root)
+  const siblingJsonl = join(dirname(sqliteRoot), 'sessions')
+  if (basename(sqliteRoot) !== 'sessions-sqlite') return undefined
+  if (!statSync(siblingJsonl, { throwIfNoEntry: false })?.isDirectory()) return undefined
+  if (!await jsonlProviderAvailable()) return undefined
+  return { ...config, jsonlRoot: siblingJsonl }
+}
+
 /** Mount the backend: a tracker for live routing plus the persistence service. */
 export async function apply(ctx: Context, config: Config): Promise<void> {
-  // A JSONL root is the only thing that makes a JSONL session creatable, so it is
-  // also the answer to "can this install offer that format". Saying where the
-  // root is therefore selects the mixed mount whether or not `hybrid` was set:
-  // the alternative was a settings page whose JSONL card is permanently dead
-  // even though the profile is pointing at a perfectly good JSONL tree.
-  const target = config.hybrid || config.jsonlRoot !== ''
-    ? await mountHybrid(ctx, config)
-    : await mountStandalone(ctx, config)
+  let sqliteForColdPages: SqliteSessionPersistence | undefined
+  const onSqliteReady = (instance: SqliteSessionPersistence): void => { sqliteForColdPages = instance }
+  const dualConfig = await resolveDualMountConfig(config)
+  const target = dualConfig !== undefined
+    ? await mountHybrid(ctx, dualConfig, onSqliteReady)
+    : await mountStandalone(ctx, config, onSqliteReady)
+  // Installed independently of the console target: headless profiles also page
+  // and reference session history through the wrapped host services.
+  let queryErrorCtor: SessionReadWindowOptions['queryErrorCtor']
+  if (config.coldWindowReads !== false) {
+    try {
+      const mod = await import('@deepseek-ai/dsh-session-query')
+      queryErrorCtor = mod.SessionQueryError
+    } catch {
+      // Optional package: without it there is no sessionQuery service to wrap.
+    }
+  }
+  installSessionReadWindows(ctx, {
+    enabled: config.coldWindowReads !== false,
+    minColdEvents: config.coldWindowMinEvents ?? 4096,
+    preparedCacheSize: config.coldObservationCacheSize ?? 2,
+    ...(queryErrorCtor === undefined ? {} : { queryErrorCtor }),
+    readColdHistoryPage: (sessionId, query, signal) =>
+      sqliteForColdPages?.readColdHistoryPage(sessionId, query, signal) ?? Promise.resolve(undefined),
+  })
   // The read-only console is a Web GUI surface: without a `connection` (a
   // headless profile) there is nothing to answer, and the backend stands alone.
   // Not awaited on purpose: a profile that never mounts `connection` would
@@ -1060,17 +1175,10 @@ function stateDirectoryOf(config: Config): string {
     : resolve(config.stateDirectory)
 }
 
-/**
- * Formats this install can actually create conversations on.
- *
- * A standalone mount serves one backend, and offering the other would be a switch
- * that silently meant nothing. Hybrid mounts both, so both are offered.
- */
-function formatsOf(config: Config): readonly SessionFormat[] {
-  // Both are creatable exactly when both backends are mounted, which is the same
-  // condition that picks the mixed mount.
-  return config.hybrid || config.jsonlRoot !== '' ? ['sqlite', 'jsonl'] : ['sqlite']
-}
+/** Formats a pure standalone mount can create conversations on. */
+const STANDALONE_FORMATS: readonly SessionFormat[] = ['sqlite']
+/** Formats a mount with both members mounted behind the router can serve. */
+const DUAL_FORMATS: readonly SessionFormat[] = ['sqlite', 'jsonl']
 
 /**
  * Say something an operator has to act on.
@@ -1090,6 +1198,7 @@ function announce(ctx: Context, message: string): void {
 async function mountStandalone(
   ctx: Context,
   config: Config,
+  onSqliteReady?: (instance: SqliteSessionPersistence) => void,
 ): Promise<ConsoleConfig | undefined> {
   let service!: Fiber
   let instance: SqliteSessionPersistence | undefined
@@ -1128,7 +1237,8 @@ async function mountStandalone(
   // the reads before the executor goes away.
   scheduleWarmUp(ctx, instance, config)
   if (instance === undefined) return undefined
-  const formats = formatsOf(config)
+  onSqliteReady?.(instance)
+  const formats = STANDALONE_FORMATS
   // Restore bounded measurement history before exposing the latency panel.
   await attachMetricsJournal(instance.metrics, stateDirectoryOf(config))
   // Created here rather than in the console so the saved switches are already in
@@ -1159,6 +1269,7 @@ async function mountStandalone(
 async function mountHybrid(
   ctx: Context,
   config: Config,
+  onSqliteReady?: (instance: SqliteSessionPersistence) => void,
 ): Promise<ConsoleConfig | undefined> {
   if (config.jsonlRoot === '') {
     throw new Error(
@@ -1227,6 +1338,7 @@ async function mountHybrid(
   if (sqliteMember === undefined || jsonlMember === undefined) {
     throw new Error(`${name}: hybrid mode could not resolve both member backends`)
   }
+  onSqliteReady?.(sqliteMember)
 
   const backends: RoutedBackend[] = [
     { id: 'sqlite', persistence: sqliteMember, label: `${name} (sqlite)` },
@@ -1238,7 +1350,10 @@ async function mountHybrid(
   }
 
   let catalog = await SessionBackendCatalog.open(stateDirectory)
-  if (catalog.size === 0) {
+  // Automatic-migration mounts pre-scan both providers so the catalog is ready
+  // for the migration runner. A pure format-switch router resolves unknown
+  // sessions lazily on `stat`/`open`/`list`, avoiding a startup walk of JSONL.
+  if (config.hybrid && catalog.size === 0) {
     const rebuilt = await rebuildCatalog(stateDirectory, backends, routerConfig)
     catalog = rebuilt.catalog
     for (const conflict of rebuilt.conflicts) {
@@ -1280,7 +1395,7 @@ async function mountHybrid(
   await attachMigrationJournal(stateDirectory)
   await attachMetricsJournal(sqliteMember.metrics, stateDirectory)
   scheduleWarmUp(ctx, sqliteMember, config)
-  const formats = formatsOf(config)
+  const formats = DUAL_FORMATS
   const preferences = createPreferencesHost(
     preferencesPath(stateDirectory),
     formats,
@@ -1296,8 +1411,9 @@ async function mountHybrid(
   // operator reads to learn where the next conversation will land, and a profile
   // that saved "jsonl" would otherwise be reported as "sqlite" until the first
   // switch was made in the panel.
+  const modeLabel = config.hybrid ? 'hybrid mode' : 'dual-backend routing (automatic migration off)'
   ctx.logger.info(
-    `${name}: hybrid mode, ${catalog.size} routed session(s), catalog "${catalog.location}", new sessions on "${routerConfig.newSessionBackend}"`,
+    `${name}: ${modeLabel}, ${catalog.size} routed session(s), catalog "${catalog.location}", new sessions on "${routerConfig.newSessionBackend}"`,
   )
   type SessionCatalog = {
     list(request: Record<string, never>, signal: AbortSignal): Promise<{
@@ -1346,7 +1462,7 @@ async function mountHybrid(
   // Mount-focused tests may explicitly disable activation work; production
   // bundle activation always starts it. The disposer joins the runner so member
   // providers remain alive until any in-flight item has released its leases.
-  const autoMigrationEnabled = process.env.NODE_ENV !== 'test' || process.env.DSH_AUTO_MIGRATION_TEST === '1'
+  const autoMigrationEnabled = (process.env.NODE_ENV !== 'test' || process.env.DSH_AUTO_MIGRATION_TEST === '1') && config.hybrid
   if (autoMigrationEnabled) {
     const automaticJob = startAutomaticMigration(migrations, automaticMigration.signal)
     ctx.effect(function* () {
