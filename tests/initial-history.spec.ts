@@ -62,6 +62,30 @@ describe('first-follow-only lightweight history', () => {
     const unsupported = { session: {} }
     expect(createInitialHistoryRemote(unsupported, () => true)).toBe(unsupported)
   })
+  it('supports the 0.4 events endpoint while preserving events, follow optimization and readonly accessors', async () => {
+    const seen: Array<{ request: ReturnType<typeof request>; signal?: AbortSignal }> = []
+    const events = vi.fn(function (this: unknown, ...args: unknown[]) { return { receiver: this, args } })
+    const follow = function (req: ReturnType<typeof request>, signal?: AbortSignal) {
+      seen.push({ request: req, signal })
+      return (async function* () { yield snapshot(); yield { type: 'event', event: { seq: 9 } } })()
+    }
+    const session = Object.create(null) as { follow: typeof follow; events: typeof events }
+    Object.defineProperties(session, {
+      follow: { configurable: false, get: () => follow },
+      events: { configurable: false, get: () => events },
+    })
+    Object.freeze(session)
+    const remote = Object.freeze({ session, $stream: () => undefined })
+    const facade = createInitialHistoryRemote(remote, () => true)
+    const original = request(); const before = structuredClone(original)
+    await Array.fromAsync(facade.session.follow(original))
+    expect(seen[0]!.request).toEqual({ ...before, turnWindow: { minMessages: 1, minTurns: 1 } })
+    expect(facade.session.page).toBeUndefined()
+    const args = { beforeSeq: 3, ...request() }
+    expect(facade.session.events!(args)).toEqual({ receiver: remote.session, args: [args] })
+    expect(events).toHaveBeenCalledTimes(1)
+    expect(Object.getOwnPropertyDescriptor(remote.session, 'follow')!.set).toBeUndefined()
+  })
   it('keeps HISTORY and JUMP page arguments, caller signal, and Gateway initial request unchanged', async () => {
     const { remote, page } = remoteOf()
     const facade = createInitialHistoryRemote(remote, () => true)

@@ -10,6 +10,11 @@ interface Runtime {
   sessionController: { state(request: { sessionId: SessionId }, signal: AbortSignal): Promise<State> }
   subagents?: { listDescendants(id: SessionId, signal?: AbortSignal): Promise<readonly { kind: string; id: SessionId; activity?: string }[]> }
 }
+/** Factory methods on 0.2–0.3 `agentLoop`, and on 0.4 `ctx.agents`. */
+const FACTORY_METHODS: ReadonlyArray<{ readonly target: 'agentLoop' | 'agents'; readonly names: readonly string[] }> = [
+  { target: 'agentLoop', names: ['createAgent', 'createFromData', 'resume', 'resumeWith'] },
+  { target: 'agents', names: ['create', 'resume', 'createFromData'] },
+]
 export class MigrationSessionBusyError extends Error {
   readonly sessionId: string
   readonly waitable: boolean
@@ -31,34 +36,39 @@ export class MigrationRuntime {
   private readonly runtime: Runtime
   constructor(runtime: Runtime) {
     this.runtime = runtime
-    try { for (const name of ['createAgent', 'createFromData', 'resume', 'resumeWith'] as const) {
-      const target = runtime.agentLoop
-      const descriptor = Object.getOwnPropertyDescriptor(target, name)
-      let declared = descriptor
-      let prototype: object | null = target
-      while (declared === undefined && (prototype = Object.getPrototypeOf(prototype) as object | null) !== null) declared = Object.getOwnPropertyDescriptor(prototype, name)
-      const original: unknown = declared?.value
-      if (typeof original !== 'function') continue
-      const owner = this
-      const remember = (result: unknown): void => {
-        if (owner.active && result !== null && typeof result === 'object') {
-          const candidate = result as Partial<Handle>
-          if (candidate.agent !== undefined && typeof candidate.agent === 'object' && typeof candidate.dispose === 'function') owner.handles.set(candidate.agent, candidate as Handle)
-        }
+    try {
+      for (const methods of FACTORY_METHODS) {
+        const target: object = methods.target === 'agentLoop' ? runtime.agentLoop : runtime.agents
+        for (const name of methods.names) this.wrapFactory(target, name)
       }
-      const wrapped = function(this: unknown, ...args: unknown[]): unknown {
-        const result: unknown = Reflect.apply(original, this, args)
-        if (result instanceof Promise) void result.then(remember, () => undefined)
-        else remember(result)
-        return result
+    } catch (error) { this.dispose(); throw error }
+  }
+  private wrapFactory(target: object, name: string): void {
+    const descriptor = Object.getOwnPropertyDescriptor(target, name)
+    let declared = descriptor
+    let prototype: object | null = target
+    while (declared === undefined && (prototype = Object.getPrototypeOf(prototype) as object | null) !== null) declared = Object.getOwnPropertyDescriptor(prototype, name)
+    const original: unknown = declared?.value
+    if (typeof original !== 'function') return
+    const owner = this
+    const remember = (result: unknown): void => {
+      if (owner.active && result !== null && typeof result === 'object') {
+        const candidate = result as Partial<Handle>
+        if (candidate.agent !== undefined && typeof candidate.agent === 'object' && typeof candidate.dispose === 'function') owner.handles.set(candidate.agent, candidate as Handle)
       }
-      Object.defineProperty(target, name, { value: wrapped, configurable: true, writable: true })
-      this.restore.push(() => {
-        if (Object.getOwnPropertyDescriptor(target, name)?.value !== wrapped) return
-        if (descriptor === undefined) Reflect.deleteProperty(target, name)
-        else Object.defineProperty(target, name, descriptor)
-      })
-    } } catch (error) { this.dispose(); throw error }
+    }
+    const wrapped = function(this: unknown, ...args: unknown[]): unknown {
+      const result: unknown = Reflect.apply(original, this, args)
+      if (result instanceof Promise) void result.then(remember, () => undefined)
+      else remember(result)
+      return result
+    }
+    Object.defineProperty(target, name, { value: wrapped, configurable: true, writable: true })
+    this.restore.push(() => {
+      if (Object.getOwnPropertyDescriptor(target, name)?.value !== wrapped) return
+      if (descriptor === undefined) Reflect.deleteProperty(target, name)
+      else Object.defineProperty(target, name, descriptor)
+    })
   }
   dispose(): void { this.active = false; this.lifetime.abort(new Error('会话生命周期监听已卸载')); for (const undo of this.restore.reverse()) undo() }
   prepare(id: string, notice?: (message?: string) => void): Promise<void> {

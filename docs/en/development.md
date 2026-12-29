@@ -11,7 +11,7 @@
 | --- | --- |
 | Node.js | >= 24.22.3 |
 | npm | any recent version |
-| DSH | `0.3.0-rc.2` (peer, `0.3.0-rc.2`) |
+| DSH | `>= 0.3.0-rc.2` (peer; tested on 0.3.0-rc.2 and 0.4.0-rc.2) |
 | Python | 3.x, only for the benchmark charts (`zstandard`, `matplotlib`) |
 
 ## Build

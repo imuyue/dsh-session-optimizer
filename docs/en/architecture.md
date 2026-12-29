@@ -120,6 +120,8 @@ A missing parent throws `SessionPersistenceNotFoundError`; an `endSeq` past the 
 
 `HybridSessionPersistence` occupies the single `sessionPersistence` slot; the official JSONL entry in `cordis.patch.yml` must be `disabled: true`. `open` consults the routing table first and falls back to the other backend, healing the table when it finds a session the table does not know. `create` uses `newSessionBackend` (`sqlite` by default). `list` merges both sides and de-duplicates by id. A corrupt routing table only produces a warning and can be rebuilt.
 
+Under the 0.4 contract the SQLite member implements `capabilities()` (`delete: true`) and `reserveDeletion`: while a reservation is held, write opens and creates are refused in this process while reads, `stat` and `list` keep working; deletion clears the session directory while holding the store hold and write lease, then releases the lease and removes the directory (POSIX renames to a `.deleting-*` residue directory, Windows clears entries and removes the empty directory; residue names are always skipped by listings). Durable writes report `session-persistence/flush` through `notifyFlushed`, and the hybrid router's `drainFlushed` drains both members. A fork's `parentSource.continuation` is resolved by reading the parent prefix from storage and appending the child's own events; in hybrid mode a JSONL parent forked into SQLite reads the prefix across backends, while a SQLite parent keeps its fork child on SQLite.
+
 ## Source map
 
 | file | responsibility |

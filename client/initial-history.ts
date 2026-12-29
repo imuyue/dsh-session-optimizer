@@ -14,12 +14,16 @@ export interface InitialHistoryFactoryOptions {
   readonly onChange?: (diagnostics: InitialHistoryDiagnostics) => void
 }
 type HistoryEvent = { kind: 'attempt' | 'used' | 'fallback'; generation: string | number }
+interface RemoteSessionShape {
+  follow(request: Record<string, unknown>, signal?: AbortSignal): AsyncIterable<unknown>
+  /** 0.2.x–0.3.0-rc.2 history endpoint; removed in 0.3.0-rc.3. */
+  page?(...args: unknown[]): unknown
+  /** 0.3.0-rc.3+ history endpoint (0.4 SessionEventStream reads this). */
+  events?(...args: unknown[]): unknown
+}
 interface RemoteShape {
   $stream(...args: unknown[]): unknown
-  session: {
-    follow(request: Record<string, unknown>, signal?: AbortSignal): AsyncIterable<unknown>
-    page(...args: unknown[]): unknown
-  }
+  session: RemoteSessionShape
 }
 const POLICY_CHANGED = Symbol('initial-history-policy-changed')
 function record(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) }
@@ -44,7 +48,8 @@ function completeBoundary(frame: Record<string, unknown>): boolean {
 }
 function compatible(remote: unknown): remote is RemoteShape {
   return record(remote) && typeof remote.$stream === 'function' && record(remote.session) &&
-    typeof remote.session.follow === 'function' && typeof remote.session.page === 'function'
+    typeof remote.session.follow === 'function' &&
+    (typeof remote.session.page === 'function' || typeof remote.session.events === 'function')
 }
 /**
  * Keep Gateway.open(HISTORY_PAGE_OPTIONS) unchanged. Only rewrite the first outbound
@@ -55,11 +60,10 @@ export function createInitialHistoryRemote<T>(remote: T, getPolicy: InitialHisto
   const notify = (kind: HistoryEvent['kind'], generation: string | number) => { try { onEvent?.({ kind, generation }) } catch { /* Diagnostic callbacks do not alter the journal. */ } }
   if (!compatible(remote)) return remote
   let snapshotSeen = false
-  const facade: RemoteShape = {
-    $stream: (...args) => remote.$stream(...args),
-    session: {
-      page: (...args) => remote.session.page(...args),
-      async *follow(request, callerSignal) {
+  const session: RemoteSessionShape = {
+    ...(typeof remote.session.page === 'function' ? { page: (...args: unknown[]) => remote.session.page!(...args) } : {}),
+    ...(typeof remote.session.events === 'function' ? { events: (...args: unknown[]) => remote.session.events!(...args) } : {}),
+    async *follow(request, callerSignal) {
         callerSignal?.throwIfAborted()
         const initial = policy(getPolicy)
         const small = !snapshotSeen && initial.enabled && eligible(request)
@@ -123,10 +127,9 @@ export function createInitialHistoryRemote<T>(remote: T, getPolicy: InitialHisto
           callerSignal?.throwIfAborted()
           useSmall = false
         }
-      }
-    }
+      },
   }
-  return facade as unknown as T
+  return { $stream: (...args: unknown[]) => remote.$stream(...args), session } as unknown as T
 }
 /** Read-only factory used by an exact-version doOpen hook. Parent owns installation. */
 export function installInitialHistoryFactory(getPolicy: InitialHistoryPolicyGetter, target: object = globalThis, options: InitialHistoryFactoryOptions = {}): () => void {

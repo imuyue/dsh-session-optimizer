@@ -9,7 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D24.22.3-3c873a.svg" alt="node"></a>
   <a href="https://github.com/imuyue/dsh-session-optimizer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/imuyue/dsh-session-optimizer/ci.yml?label=ci" alt="ci"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%5E0.3.0--rc.2-4b5563.svg" alt="dsh"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%3E%3D0.3.0--rc.2-4b5563.svg" alt="dsh"></a>
 </p>
 
 <p align="center"><a href="README.md">简体中文</a></p>
@@ -127,7 +127,7 @@ python benchmarks/storage_shape_benchmark.py
 
 | item    | value                                     |
 | ------- | ----------------------------------------- |
-| DSH     | `^0.3.0-rc.2`, contract version 4        |
+| DSH     | `>=0.3.0-rc.2` (no upper bound; tested on 0.3.0-rc.2 and 0.4.0-rc.2), contract version 4 |
 | Node.js | `>=24.22.3`                               |
 | formats | reads store layout v1 and v2, writes v2   |
 

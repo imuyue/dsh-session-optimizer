@@ -15,9 +15,12 @@
  * @module dsh-session-optimizer/index
  */
 
+import { randomBytes } from 'node:crypto'
 import { statSync } from 'node:fs'
+import { readdir, rename, rm, rmdir } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import {
   type SessionEvent,
   type SessionHeader,
@@ -34,9 +37,12 @@ import {
   materializeAppendBatch,
   assertContiguous,
   assertVersion,
+  type SessionDeletionReservation,
+  type SessionPersistenceCapabilities,
   type SessionPersistenceCreateOptions,
   type SessionPersistenceListOptions,
   type SessionPersistenceOpenOptions,
+  type SessionPersistenceReserveDeletionOptions,
   type SessionPersistenceSnapshot,
   type SessionPersistenceStatOptions,
   type SessionAccess,
@@ -54,8 +60,9 @@ import { PreviewReader } from './history-preview.ts'
 import { createPerformanceTool, type PerformanceToolRegistry } from './performance-tool.ts'
 import { PAGE_TRANSFER_POLICY, registerPageTransferPolicy } from './page-transfer.ts'
 import { InlineExecutor, type StorageExecutor } from './executor.ts'
-import { databasePath, decodeSegment, encodeSegment, sessionDir } from './format.ts'
+import { DELETION_RESIDUE_INFIX, databasePath, decodeSegment, encodeSegment, sessionDir } from './format.ts'
 import { SessionWriteLease } from './lease.ts'
+import { withStoreHeld } from './store-lease.ts'
 import { attachMigrationJournal, type MigrationHost } from './migrate.ts'
 import { installMigrationRuntime } from './migration-runtime.ts'
 import { cloneWorkspaceAttacher, readWorkspaceMemberships, type MigrationWorkspaceRegistry } from './migration-workspace.ts'
@@ -230,14 +237,17 @@ function validateInheritedCount(header: SessionHeader, inheritedEventCount: numb
 interface ForkSource {
   readonly sessionId: SessionId
   readonly endSeq: number
-  readonly events: readonly SessionEvent[]
+  /** 0.2.3–0.3 hosts send the complete child log here. */
+  readonly events?: readonly SessionEvent[]
+  /** 0.4+ hosts send only the child's own events from `endSeq`; the parent prefix is read from storage. */
+  readonly continuation?: readonly SessionEvent[]
 }
 
 function forkSourceOf(options: SessionPersistenceCreateOptions | undefined): ForkSource | undefined {
   const fork = (options as { readonly parentSource?: ForkSource } | undefined)?.parentSource
   if (fork === undefined) return undefined
-  if (!Array.isArray(fork.events)) {
-    throw new Error('a fork source must carry the events it forked from')
+  if (!Array.isArray(fork.events) && !Array.isArray(fork.continuation)) {
+    throw new Error('a fork source must carry the events it forked from or a continuation')
   }
   return fork
 }
@@ -253,6 +263,109 @@ function forkSourceOf(options: SessionPersistenceCreateOptions | undefined): For
  */
 function normalizeHeader(header: SessionHeader): SessionHeader {
   return { ...header, delegationDepth: header.delegationDepth ?? 0 }
+}
+
+/** Backend bookkeeping updated when a deletion reservation ends. */
+interface DeletionOwner {
+  forgetDeleted(id: SessionId): void
+  endReservation(id: SessionId, lease: SessionWriteLease | undefined): Promise<void>
+  reportResidue(path: string, error: unknown): void
+}
+
+/**
+ * Write ownership of one session held for deletion.
+ *
+ * Mirrors the official JSONL reservation: while held, this process's writer
+ * claim refuses write opens and creates; the directory is renamed to a residue
+ * name under the kernel lease and the hold, then removed after the reservation
+ * ends. A failed rename leaves the session intact and the reservation held so
+ * the caller can release it.
+ */
+class SqliteDeletionReservation implements SessionDeletionReservation {
+  private state: 'held' | 'released' | 'deleted' = 'held'
+  private deleting: Promise<void> | undefined
+
+  constructor(
+    private readonly owner: DeletionOwner,
+    private readonly id: SessionId,
+    private readonly database: string | undefined,
+    private readonly dir: string | undefined,
+    private readonly lease: SessionWriteLease | undefined,
+  ) {}
+
+  delete(): Promise<void> {
+    if (this.state !== 'held') {
+      return Promise.reject(new Error(`session "${this.id}": the deletion reservation is already ${this.state}`))
+    }
+    this.deleting ??= this.removeHistory()
+    return this.deleting
+  }
+
+  private async removeHistory(): Promise<void> {
+    const dir = this.dir
+    const database = this.database
+    if (dir === undefined || database === undefined) {
+      this.state = 'deleted'
+      await this.owner.endReservation(this.id, this.lease)
+      return
+    }
+    if (process.platform === 'win32') {
+      // Windows refuses renaming a directory containing our open lock-marker
+      // handle. Remove its contents under the lease and the store hold (so
+      // cached SQLite connections are closed first), then release the marker
+      // and remove the now-empty directory. `session.db` is gone before the
+      // lease ends, so no reader can observe the deleted session meanwhile.
+      await withStoreHeld(database, async () => {
+        const entries = (await readdir(dir, { withFileTypes: true }))
+          .sort((left, right) => Number(right.name.startsWith('session.db')) - Number(left.name.startsWith('session.db')))
+        for (const entry of entries) {
+          if (entry.name === 'session.lock') continue
+          await rm(join(dir, entry.name), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+        }
+      })
+      this.state = 'deleted'
+      this.owner.forgetDeleted(this.id)
+      await this.owner.endReservation(this.id, this.lease)
+      try {
+        await rmdir(dir)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        // ENOTEMPTY: a concurrent creator reused the directory (a directory
+        // without session.db is invisible to listings); ENOENT: already gone.
+        if (code !== 'ENOENT' && code !== 'ENOTEMPTY') this.owner.reportResidue(dir, error)
+      }
+      return
+    }
+    const residue = `${dir}${DELETION_RESIDUE_INFIX}${randomBytes(6).toString('hex')}`
+    // Release cached connections and keep this store shut across the rename:
+    // on POSIX the open lock descriptor does not prevent renaming the directory.
+    await withStoreHeld(database, async () => { await rename(dir, residue) })
+    this.state = 'deleted'
+    this.owner.forgetDeleted(this.id)
+    await this.owner.endReservation(this.id, this.lease)
+    try {
+      await rm(residue, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    } catch (error) {
+      this.owner.reportResidue(residue, error)
+    }
+  }
+
+  async release(): Promise<void> {
+    if (this.deleting !== undefined) {
+      try {
+        await this.deleting
+      } catch {
+        // A failed deletion leaves the reservation held; release it below.
+      }
+    }
+    if (this.state !== 'held') return
+    this.state = 'released'
+    await this.owner.endReservation(this.id, this.lease)
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.release()
+  }
 }
 
 /** The backend. One instance per profile; one file per session. */
@@ -276,6 +389,7 @@ export class SqliteSessionPersistence extends SessionPersistence {
    * stays undefined there and a saved preference is simply remembered.
    */
   private backendSwitch: ((format: SessionFormat) => void) | undefined
+  private forkParentReader: ((parentId: SessionId, signal?: AbortSignal) => Promise<readonly SessionEvent[] | undefined>) | undefined
   private readonly tracker: SqliteBackendTracker
 
   constructor(
@@ -283,9 +397,11 @@ export class SqliteSessionPersistence extends SessionPersistence {
     config: Config,
     tracker: SqliteBackendTracker,
   ) {
-    super(ctx)
+    const root = resolve(config.root)
+    // 0.4 identifies a logical store by kind and absolute root; 0.3 ignores the second argument.
+    super(ctx, { kind: 'sqlite', root })
     this.tracker = tracker
-    this.root = resolve(config.root)
+    this.root = root
     this.settings = {
       journalMode: config.journalMode,
       synchronous: config.synchronous,
@@ -436,6 +552,20 @@ export class SqliteSessionPersistence extends SessionPersistence {
     this.backendSwitch = redirect
   }
 
+  /**
+   * Hybrid hook: read a fork parent's stored events when the parent lives on
+   * another mounted backend (e.g. JSONL history while new sessions target SQLite).
+   */
+  setForkParentReader(reader: (parentId: SessionId, signal?: AbortSignal) => Promise<readonly SessionEvent[] | undefined>): void {
+    this.forkParentReader = reader
+  }
+
+  /** Report a durable change to the 0.4 flush notification bus; no-op on 0.3 hosts. */
+  private notifyStored(id: SessionId): void {
+    const notify = (this as unknown as { notifyFlushed?: (sessionId: SessionId) => void }).notifyFlushed
+    if (typeof notify === 'function') notify.call(this, id)
+  }
+
   /** Create a session and hand back a write handle. Nothing touches disk yet. */
   async create(
     header: SessionHeader,
@@ -458,6 +588,17 @@ export class SqliteSessionPersistence extends SessionPersistence {
       }
       options?.signal?.throwIfAborted()
       const fork = forkSourceOf(options)
+      if (fork !== undefined && Array.isArray(fork.continuation)) {
+        // 0.4 fork contract: fail on a seeded cut mismatch before reading the
+        // parent, and refuse a continuation that does not continue at endSeq.
+        if (snapshot.isSeeded && inheritedEventCount !== fork.endSeq) {
+          throw new HarnessError(
+            `session "${snapshot.id}": fork inherits ${String(inheritedEventCount)} events but shares ${String(fork.endSeq)} with its parent`,
+            'SESSION_FORK_INHERITED_COUNT_MISMATCH',
+          )
+        }
+        assertContiguous(snapshot.id, fork.continuation, fork.endSeq)
+      }
       // registerCreated is the atomic guard: a concurrent create loses here.
       this.tracker.registerCreated(snapshot, inheritedEventCount)
       let cursor = 0
@@ -508,28 +649,55 @@ export class SqliteSessionPersistence extends SessionPersistence {
     const live = this.tracker.writerOf(fork.sessionId)
     if (live !== undefined) await live.flush()
     signal?.throwIfAborted()
-    const parentPath = await this.executor.findDatabase(this.root, fork.sessionId)
-    if (parentPath === undefined) throw new SessionPersistenceNotFoundError(fork.sessionId)
-    const stored = await this.executor.storedEventCount(parentPath, this.settings)
-    if (fork.endSeq > stored) {
-      throw new SessionPersistenceCorruptionError(
-        `session "${header.id}" forks from "${fork.sessionId}" at seq ${fork.endSeq}, but that session stores only ${stored} event(s) (SESSION_FORK_PREFIX_NOT_PERSISTED)`,
-        {},
-      )
+    let log: readonly SessionEvent[]
+    if (Array.isArray(fork.events)) {
+      // 0.2.3–0.3 fork contract: the caller hands over the complete child log.
+      const parentPath = await this.executor.findDatabase(this.root, fork.sessionId)
+      if (parentPath === undefined) throw new SessionPersistenceNotFoundError(fork.sessionId)
+      const stored = await this.executor.storedEventCount(parentPath, this.settings)
+      if (fork.endSeq > stored) {
+        throw new SessionPersistenceCorruptionError(
+          `session "${header.id}" forks from "${fork.sessionId}" at seq ${fork.endSeq}, but that session stores only ${stored} event(s) (SESSION_FORK_PREFIX_NOT_PERSISTED)`,
+          {},
+        )
+      }
+      if (fork.endSeq > fork.events.length) {
+        throw new SessionPersistenceCorruptionError(
+          `session "${header.id}" forks from "${fork.sessionId}" at seq ${fork.endSeq}, but the seed it was given holds only ${fork.events.length} event(s)`,
+          {},
+        )
+      }
+      log = materializeAppendBatch(fork.events)
+    } else {
+      // 0.4 fork contract: read the parent's stored prefix here, then append
+      // the caller's continuation. The parent may live on the JSONL member in
+      // hybrid mode; `forkParentReader` resolves that cross-backend read.
+      const continuation = fork.continuation ?? []
+      let parentEvents: readonly SessionEvent[] | undefined
+      const parentPath = await this.executor.findDatabase(this.root, fork.sessionId)
+      if (parentPath !== undefined) {
+        const loaded = await this.readAt(fork.sessionId, parentPath, signal)
+        if (loaded === undefined) throw new SessionPersistenceNotFoundError(fork.sessionId)
+        parentEvents = loaded.events
+      } else if (this.forkParentReader !== undefined) {
+        parentEvents = await this.forkParentReader(fork.sessionId, signal)
+      }
+      if (parentEvents === undefined) throw new SessionPersistenceNotFoundError(fork.sessionId)
+      if (fork.endSeq > parentEvents.length) {
+        throw new HarnessError(
+          `Parent Session "${fork.sessionId}" is not persisted through ${fork.endSeq} events`,
+          'SESSION_FORK_PREFIX_NOT_PERSISTED',
+        )
+      }
+      log = materializeAppendBatch([...parentEvents.slice(0, fork.endSeq), ...continuation])
     }
-    if (fork.endSeq > fork.events.length) {
-      throw new SessionPersistenceCorruptionError(
-        `session "${header.id}" forks from "${fork.sessionId}" at seq ${fork.endSeq}, but the seed it was given holds only ${fork.events.length} event(s)`,
-        {},
-      )
-    }
-    const log = materializeAppendBatch(fork.events)
     assertContiguous(header.id, log, 0)
     signal?.throwIfAborted()
     const path = databasePath(this.root, header.cwd, header.id)
     await this.executor.ensureDirectory(dirname(path))
     await this.executor.appendBatch(path, this.settings, header, log, false, inheritedEventCount)
     this.tracker.materialized(header.id)
+    this.notifyStored(header.id)
     return log.length
   }
 
@@ -847,6 +1015,7 @@ export class SqliteSessionPersistence extends SessionPersistence {
         inheritedEventCount,
       )
       this.tracker.materialized(header.id)
+      this.notifyStored(header.id)
     })
   }
 
@@ -856,12 +1025,14 @@ export class SqliteSessionPersistence extends SessionPersistence {
     await this.executor.ensureDirectory(dirname(path))
     await this.executor.materializeHeader(path, this.settings, header, inheritedEventCount)
     this.tracker.materialized(header.id)
+    this.notifyStored(header.id)
   }
 
   /** Drop a torn tail before the next append. */
   async truncateTornTail(header: SessionHeader, truncateTo: number): Promise<void> {
     const path = databasePath(this.root, header.cwd, header.id)
     await this.executor.truncateTail(path, this.settings, truncateTo)
+    this.notifyStored(header.id)
     const repaired = `${name}: session "${header.id}" recovered from a torn tail; invalid tail rows were discarded`
     this.ctx.logger.warn(repaired)
     recordDiagnostic('warn', 'open', repaired)
@@ -1010,6 +1181,78 @@ export class SqliteSessionPersistence extends SessionPersistence {
 
   releaseHandle(handle: SessionHandle, materialized: boolean): void {
     this.tracker.release(handle, materialized)
+  }
+
+  // -------------------------------------------------------------- deletion
+
+  /** Report that this backend can delete a stored session. */
+  capabilities(): SessionPersistenceCapabilities {
+    return { delete: true }
+  }
+
+  /**
+   * Reserve one session for deletion: claim this process's write slot, take the
+   * cross-process lease when the session is materialized, and hand back the
+   * reservation. Nothing is deleted until `delete()` runs; `release()` puts the
+   * session back to normal.
+   */
+  async reserveDeletion(
+    id: SessionId,
+    options?: SessionPersistenceReserveDeletionOptions,
+  ): Promise<SessionDeletionReservation> {
+    options?.signal?.throwIfAborted()
+    this.tracker.claimWrite(id)
+    let lease: SessionWriteLease | undefined
+    let database: string | undefined
+    try {
+      const found = await this.executor.findDatabase(this.root, id)
+      if (found !== undefined) {
+        // A case-insensitive filesystem can resolve another session's directory;
+        // the header decides which session this reservation may remove. An
+        // unreadable header stays deletable, since removal is the repair path.
+        let storedId: SessionId | undefined
+        try { storedId = (await this.executor.loadHeader(found, this.settings))?.header.id } catch { storedId = undefined }
+        if (storedId !== undefined && storedId !== id) {
+          throw new Error(`session "${id}": deletion refused because the stored log names session "${storedId}"`)
+        }
+        options?.signal?.throwIfAborted()
+        lease = await SessionWriteLease.acquire(dirname(found), id)
+        database = found
+      }
+      options?.signal?.throwIfAborted()
+      const owner: DeletionOwner = {
+        forgetDeleted: (deletedId) => {
+          this.coldPagePaths.delete(deletedId)
+          this.notifyStored(deletedId)
+        },
+        endReservation: async (reservedId, heldLease) => {
+          try {
+            await heldLease?.release()
+          } finally {
+            this.tracker.releaseClaim(reservedId)
+          }
+        },
+        reportResidue: (path, error) => {
+          const problem = `${name}: deleted session residue "${path}" remains until a later cleanup removes it: ${String(error)}`
+          this.ctx.logger.warn(problem)
+          recordDiagnostic('warn', 'delete', problem)
+        },
+      }
+      return new SqliteDeletionReservation(
+        owner,
+        id,
+        database,
+        database === undefined ? undefined : dirname(database),
+        lease,
+      )
+    } catch (error) {
+      try {
+        await lease?.release()
+      } finally {
+        this.tracker.releaseClaim(id)
+      }
+      throw error
+    }
   }
 }
 
@@ -1328,6 +1571,29 @@ async function mountHybrid(
     throw new Error(`${name}: hybrid mode could not resolve both member backends`)
   }
   onSqliteReady?.(sqliteMember)
+  // A 0.4 fork child carries only its continuation; when its parent lives on
+  // the JSONL side while the child is created in SQLite, read the parent's
+  // stored prefix from the official JSONL member after flushing its writers.
+  sqliteMember.setForkParentReader(async (parentId, signal) => {
+    const options = signal === undefined ? undefined : { signal }
+    let snapshot: SessionPersistenceSnapshot | undefined
+    try {
+      snapshot = await jsonlMember.stat(parentId, options)
+    } catch (error) {
+      if (error instanceof SessionPersistenceNotFoundError) return undefined
+      throw error
+    }
+    if (snapshot === undefined) return undefined
+    await jsonlMember.flush()
+    signal?.throwIfAborted()
+    const handle = await jsonlMember.open(parentId, 'read', options)
+    try {
+      const read = await handle.read(0, undefined, options)
+      return read.events
+    } finally {
+      await handle.close()
+    }
+  })
 
   const backends: RoutedBackend[] = [
     { id: 'sqlite', persistence: sqliteMember, label: `${name} (sqlite)` },

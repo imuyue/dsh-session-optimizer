@@ -117,3 +117,13 @@ export function sessionDir(root: string, cwd: string | undefined, id: string): s
 export function databasePath(root: string, cwd: string | undefined, id: string): string {
   return join(sessionDir(root, cwd, id), DATABASE_FILENAME)
 }
+
+/**
+ * Infix of a deletion residue directory (`<session dir>.deleting-<hex>`).
+ *
+ * A deleted session directory is renamed to a residue name while its write
+ * lease is held, then removed after the reservation ends. Listings skip any
+ * entry carrying this infix so a failed cleanup never resurrects a deleted
+ * conversation.
+ */
+export const DELETION_RESIDUE_INFIX = '.deleting-'

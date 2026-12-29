@@ -38,7 +38,7 @@ import {
   type SessionHandleReadResult,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { LoadedSession } from './database.ts'
-import { DATABASE_FILENAME, encodeSegment } from './format.ts'
+import { DATABASE_FILENAME, DELETION_RESIDUE_INFIX, encodeSegment } from './format.ts'
 import type { SessionWriteLease } from './lease.ts'
 
 /** Default fixed batching window for live events, in milliseconds. */
@@ -561,7 +561,7 @@ export async function scanSessions(root: string): Promise<Array<{ directory: str
     let sessionDirs: string[]
     try {
       sessionDirs = (await readdir(join(root, project), { withFileTypes: true }))
-        .filter((entry) => entry.isDirectory())
+        .filter((entry) => entry.isDirectory() && !entry.name.includes(DELETION_RESIDUE_INFIX))
         .map((entry) => entry.name)
     } catch {
       continue

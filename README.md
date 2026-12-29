@@ -9,7 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D24.22.3-3c873a.svg" alt="node"></a>
   <a href="https://github.com/imuyue/dsh-session-optimizer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/imuyue/dsh-session-optimizer/ci.yml?label=ci" alt="ci"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%5E0.3.0--rc.2-4b5563.svg" alt="dsh"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%3E%3D0.3.0--rc.2-4b5563.svg" alt="dsh"></a>
 </p>
 
 <p align="center"><a href="README.en.md">English</a></p>
@@ -128,7 +128,7 @@ python benchmarks/storage_shape_benchmark.py
 
 | 项目       | 值                          |
 | -------- | -------------------------- |
-| DSH      | `^0.3.0-rc.2`，契约版本 4      |
+| DSH      | `>=0.3.0-rc.2`（无上限，已实测 0.3.0-rc.2 与 0.4.0-rc.2），契约版本 4 |
 | Node.js  | `>=24.22.3`                 |
 | 存储格式     | 可读 v1 与 v2，写入 v2           |
 

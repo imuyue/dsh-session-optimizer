@@ -54,6 +54,8 @@
 
 `hybrid: true` 时插件把官方 JSONL provider 与 SQLite 同时挂在双后端路由器后面，此时必须显式给出 `jsonlRoot`，官方 `session-persistence-jsonl` 条目也必须保持挂载但 `disabled: true`（`HybridSessionPersistence` 占用唯一 `sessionPersistence` 席位，官方 provider 由插件在隔离作用域里挂载读取 JSONL 一侧）。`hybrid: false`（默认）在显式配置了 `jsonlRoot`，或处于标准默认布局（SQLite 根目录名为 `sessions-sqlite` 且同级 `sessions` 目录已存在，0.1.32 旧补丁只写 `root` 时同样命中）时也会挂载双后端，控制台里的 SQLite 与 JSONL 两张格式卡都能随时互相点击切换、手动转换页也可双向转换。无论 `hybrid` 取何值，插件启用时都**从不自动迁移或转换已有会话**：已有会话留在原后端正常列出、读取和追加，设置页切换只影响之后新建会话的落点；只有用户手动在“对话转换”页勾选会话并点击开始转换，或显式运行命令行 `import`/`export`，才会移动会话数据。只有自定义的 SQLite 目录旁没有 `sessions`、也没配 `jsonlRoot`（或官方 JSONL provider 包缺失）时，才退回纯 SQLite 独占挂载，那种情况下 JSONL 卡才不可用。
 
+插件支持 DSH `>=0.3.0-rc.2`（不设最大版本上限），已在 0.3.0-rc.2 与 0.4.0-rc.2 上验证。0.4 下 SQLite 后端支持官方会话删除（`capabilities().delete = true` 与 `reserveDeletion`）、通过 `session-persistence/flush` 通知官方 `session-search-sqlite` 刷新索引，并实现新 fork 的 `parentSource.continuation` 契约；查询与冷读包装在 0.4 的 `sessionQuery` / `sessionController` 服务上同样生效。
+
 ## 控制台偏好
 
 控制台写 `<stateDirectory>/console-settings.json`：

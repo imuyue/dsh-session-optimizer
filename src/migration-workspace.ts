@@ -2,9 +2,14 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 
 /** Public Workspace subset; no dependency on internal registry state. */
 export interface MigrationWorkspaceRegistry {
+  /** 0.4 environment store: the workspace's main directory is read through its default environment. */
+  readonly environments?: { mainDirectory(id: never): string }
   list(): Array<{
     readonly id?: string
+    /** 0.3 and earlier stored the directory on the workspace itself. */
     readonly path?: string
+    /** 0.4+: the environment holding this workspace's directories. */
+    readonly defaultEnvironmentId?: string
     readonly title?: string
     readonly createdAt?: string
     readonly updatedAt?: string
@@ -27,8 +32,12 @@ export function readWorkspaceMemberships(registry: () => MigrationWorkspaceRegis
     const sessionIds = [...workspace.sessionIds], matches = sessionIds.filter(id => wanted.has(id))
     if (!matches.length) continue
     for (const sessionId of matches) memberships.push({ sessionId, workspaceId: workspace.id })
-    if (typeof workspace.path === 'string' && typeof workspace.title === 'string' && typeof workspace.createdAt === 'string' && typeof workspace.updatedAt === 'string') {
-      workspaces.push({ workspaceId: workspace.id, path: workspace.path, title: workspace.title, createdAt: workspace.createdAt, updatedAt: workspace.updatedAt, sessionIds })
+    let path = typeof workspace.path === 'string' ? workspace.path : undefined
+    if (path === undefined && typeof workspace.defaultEnvironmentId === 'string' && current.environments !== undefined) {
+      try { path = current.environments.mainDirectory(workspace.defaultEnvironmentId as never) } catch { path = undefined }
+    }
+    if (path !== undefined && typeof workspace.title === 'string' && typeof workspace.createdAt === 'string' && typeof workspace.updatedAt === 'string') {
+      workspaces.push({ workspaceId: workspace.id, path, title: workspace.title, createdAt: workspace.createdAt, updatedAt: workspace.updatedAt, sessionIds })
     }
   }
   return { memberships, workspaces }

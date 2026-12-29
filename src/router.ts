@@ -29,16 +29,20 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
   SessionAlreadyExistsError,
   SessionPersistence,
   SessionPersistenceNotFoundError,
   type SessionAccess,
+  type SessionDeletionReservation,
   type SessionHandle,
+  type SessionPersistenceCapabilities,
   type SessionPersistenceCreateOptions,
   type SessionPersistenceListOptions,
   type SessionPersistenceOpenOptions,
+  type SessionPersistenceReserveDeletionOptions,
   type SessionPersistenceSnapshot,
   type SessionPersistenceStatOptions,
 } from '@deepseek-ai/dsh-session-persistence'
@@ -111,7 +115,16 @@ export class HybridSessionPersistence extends SessionPersistence {
     backends: readonly RoutedBackend[],
     config: RouterConfig = DEFAULT_ROUTER_CONFIG,
   ) {
-    super(ctx)
+    // Store identity for derived caches on 0.4: deterministic for the same pair
+    // of member stores, distinct from a standalone SQLite or JSONL store. 0.3
+    // ignores the extra constructor argument.
+    super(ctx, {
+      kind: 'session-optimizer-hybrid',
+      root: [...backends]
+        .sort((left, right) => left.id.localeCompare(right.id))
+        .map(backend => `${backend.id}=${String((backend.persistence as { persistenceId?: unknown }).persistenceId ?? backend.id)}`)
+        .join(';'),
+    })
     this.catalog = catalog
     this.config = config
     this.backends = new Map(backends.map((backend) => [backend.id, backend]))
@@ -139,7 +152,21 @@ export class HybridSessionPersistence extends SessionPersistence {
   ): Promise<SessionHandle> {
     const id = header.id
     const routed = this.catalog.backendOf(id)
-    const requested = routed ?? this.config.newSessionBackend
+    const requestedId = routed ?? this.config.newSessionBackend
+    const statOptions = options?.signal === undefined ? undefined : { signal: options.signal }
+    // 0.4 forks pass only `continuation` and expect the creating backend to read
+    // the parent's stored prefix. Our SQLite backend can copy a prefix from
+    // either member, whereas the official JSONL backend only reads its own root.
+    // So when the parent lives in SQLite and the new-session target is JSONL,
+    // create the fork child on SQLite too rather than failing on a missing JSONL
+    // parent (or polluting the JSONL root with a copy of the parent).
+    const fork = options?.parentSource as { sessionId?: SessionId; continuation?: readonly unknown[] } | undefined
+    let requested = requestedId
+    if (requestedId === 'jsonl' && fork !== undefined && fork.sessionId !== undefined && Array.isArray(fork.continuation)) {
+      const parentBackend = await this.locate(fork.sessionId, statOptions)
+      if (parentBackend === undefined) throw new SessionPersistenceNotFoundError(fork.sessionId)
+      if (parentBackend !== 'jsonl') requested = parentBackend
+    }
     const backend = this.backend(requested)
     // Switching the new-session format must never mint a second copy of an id
     // the other backend already stores (an unrouted JSONL or SQLite session).
@@ -148,7 +175,7 @@ export class HybridSessionPersistence extends SessionPersistence {
         if (otherId === requested) continue
         const other = this.backends.get(otherId)
         if (other === undefined) continue
-        if (await lookUp(other, id, options?.signal === undefined ? undefined : { signal: options.signal }) !== undefined) {
+        if (await lookUp(other, id, statOptions) !== undefined) {
           throw new SessionAlreadyExistsError(id)
         }
       }
@@ -264,6 +291,87 @@ export class HybridSessionPersistence extends SessionPersistence {
     }
     await this.persistCatalog()
     return kept
+  }
+
+  // --------------------------------------------------------- 0.4 extensions
+
+  /**
+   * Report that deletion is available when any mounted member supports it. Our
+   * SQLite member and the 0.4 official JSONL member both do; on a 0.3 host the
+   * JSONL member has no `capabilities` and is simply skipped.
+   */
+  capabilities(): SessionPersistenceCapabilities {
+    for (const backend of this.backends.values()) {
+      const capabilities = (backend.persistence as { capabilities?: () => SessionPersistenceCapabilities }).capabilities
+      if (typeof capabilities !== 'function') continue
+      try {
+        if (capabilities.call(backend.persistence).delete) return { delete: true }
+      } catch {
+        // A member that cannot answer capabilities must not stop the other member from offering deletion.
+      }
+    }
+    return { delete: false }
+  }
+
+  /**
+   * Reserve deletion on the backend that holds `id` (or on the default backend
+   * for an unstored id). After `delete()`, the routing table entry is removed
+   * so later lookups probe cleanly instead of hitting a stale route.
+   */
+  async reserveDeletion(
+    id: SessionId,
+    options?: SessionPersistenceReserveDeletionOptions,
+  ): Promise<SessionDeletionReservation> {
+    options?.signal?.throwIfAborted()
+    const statOptions = options?.signal === undefined ? undefined : { signal: options.signal }
+    let target = this.catalog.backendOf(id)
+    if (target !== undefined && await lookUp(this.backend(target), id, statOptions) === undefined) {
+      target = undefined
+    }
+    if (target === undefined) {
+      for (const backendId of this.config.preference) {
+        const candidate = this.backends.get(backendId)
+        if (candidate === undefined) continue
+        if (await lookUp(candidate, id, statOptions) !== undefined) {
+          target = backendId
+          this.catalog.route(id, backendId)
+          await this.persistCatalog()
+          break
+        }
+      }
+    }
+    const backend = target !== undefined ? this.backend(target) : this.backend(this.config.newSessionBackend)
+    const reserve = (backend.persistence as {
+      reserveDeletion?: (sessionId: SessionId, opts?: SessionPersistenceReserveDeletionOptions) => Promise<SessionDeletionReservation>
+    }).reserveDeletion
+    if (typeof reserve !== 'function') {
+      throw new HarnessError(
+        `Session "${id}" cannot be deleted: backend "${backend.id}" does not support deletion`,
+        'SESSION_DELETE_UNSUPPORTED',
+      )
+    }
+    const reservation = await reserve.call(backend.persistence, id, options)
+    return {
+      delete: async () => {
+        await reservation.delete()
+        if (this.catalog.backendOf(id) !== undefined) {
+          this.catalog.forget(id)
+          await this.persistCatalog()
+        }
+      },
+      release: () => reservation.release(),
+      [Symbol.asyncDispose]: () => reservation.release(),
+    }
+  }
+
+  /** Drain coalesced notifications held by the router and by each member backend. */
+  override drainFlushed(): void {
+    // 0.3's base class has no drainFlushed; optional super call keeps 0.3 safe.
+    super.drainFlushed?.()
+    for (const backend of this.backends.values()) {
+      const drain = (backend.persistence as { drainFlushed?: () => void }).drainFlushed
+      if (typeof drain === 'function') drain.call(backend.persistence)
+    }
   }
 
   // ------------------------------------------------------------------ internals

@@ -150,3 +150,59 @@ it('tracks factory handles through the real Cordis injected service view', async
   await prepare!(id)
   expect(f.handle.dispose).toHaveBeenCalledTimes(1)
 })
+
+it.each(['create', 'resume', 'createFromData'] as const)('captures 0.4 ctx.agents handles while agentLoop only exposes start: %s', async name => {
+  const agent = { id, status: 'idle', phase: { kind: 'idle' }, inbox: { hasPending: false } }
+  const live = new Map<SessionId, typeof agent>()
+  const dispose = vi.fn(async () => { live.delete(id) })
+  const handle = { agent, dispose }
+  const agentLoop = { start: vi.fn(async () => handle) }
+  const agents = {
+    get: (key: SessionId) => live.get(key),
+    create: vi.fn(async () => { live.set(id, agent); return handle }),
+    resume: vi.fn(async () => { live.set(id, agent); return handle }),
+    createFromData: vi.fn(async () => { live.set(id, agent); return handle }),
+  }
+  const state = { running: false, queue: [] as unknown[], pendingInput: [] as unknown[] }
+  const runtime = {
+    agentLoop,
+    agents,
+    sessions: { get: () => ({}), flush: vi.fn(async () => true) },
+    sessionController: { state: vi.fn(async () => state) },
+  }
+  const watcher = new MigrationRuntime(runtime); cleanups.push(() => { watcher.dispose() })
+  await agents[name]()
+  await watcher.prepare(id)
+  expect(dispose).toHaveBeenCalledTimes(1)
+  expect(agentLoop.start).not.toHaveBeenCalled()
+})
+
+it('tracks 0.4 factory handles through a real Cordis agents Service and restores prototype factories on unload', async () => {
+  const f = fixture(); f.watcher.dispose()
+  const ctx = new Context(); cleanups.push(async () => { await ctx.fiber.dispose() })
+  const callerNames: string[] = []
+  class Agents extends Service {
+    constructor(scope: Context) { super(scope, 'agents') }
+    get(key: SessionId) { return f.agents.get(key) }
+    async create(..._args: unknown[]) { callerNames.push(this.ctx.fiber.name); f.agents.set(id, f.agent); return f.handle }
+    async resume(..._args: unknown[]) { callerNames.push(this.ctx.fiber.name); f.agents.set(id, f.agent); return f.handle }
+    async createFromData(..._args: unknown[]) { callerNames.push(this.ctx.fiber.name); f.agents.set(id, f.agent); return f.handle }
+  }
+  let concrete: Agents | undefined
+  await ctx.plugin({ name: 'agents-provider', apply(scope: Context) { concrete = new Agents(scope) } })
+  await ctx.provide('agentLoop', { start: vi.fn(async () => f.handle) })
+  await ctx.provide('sessions', f.runtime.sessions)
+  await ctx.provide('sessionController', f.runtime.sessionController)
+  let prepare: ((id: string) => Promise<void>) | undefined
+  const observer = ctx.plugin({ name: 'migration-runtime-04', apply(scope: Context) { prepare = installMigrationRuntime(scope) } })
+  await observer.await()
+  await ctx.plugin({ name: 'caller', inject: ['agents'], async apply(scope: Context) {
+    const agents = scope.get('agents') as Agents
+    await agents.resume()
+  } })
+  expect(callerNames).toEqual(['caller'])
+  await prepare!(id)
+  expect(f.handle.dispose).toHaveBeenCalledTimes(1)
+  await observer.dispose()
+  expect(Object.getOwnPropertyDescriptor(concrete!, 'resume')).toBeUndefined()
+})

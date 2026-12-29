@@ -24,10 +24,27 @@ export interface FlowEntry {
   readonly component: unknown
   readonly options: { readonly priority?: number; readonly [key: string]: unknown }
   readonly registrant?: string
+  /** Loader entry package name, stamped by the 0.4 slot registry. */
+  readonly module?: string
   readonly locale?: string
   readonly store?: unknown
   readonly inject?: unknown
   readonly children?: Readonly<Record<string, { readonly kind?: string; readonly scope?: string; readonly [key: string]: unknown }>>
+}
+
+/**
+ * How the official Chat flow entry identifies itself across client builds.
+ *
+ * Old builds stamped `registrant: 'tk'`; 0.4 stamps the Loader entry's package
+ * name as `module` and the registering fiber's name as `registrant`. Accept a
+ * known official owner and reject our own override and foreign providers.
+ */
+export const OFFICIAL_CHAT_MODULE = '@deepseek-ai/dsh-client-ui-chat'
+const OFFICIAL_CHAT_MODULES = new Set([OFFICIAL_CHAT_MODULE, 'ui-chat'])
+const OFFICIAL_CHAT_REGISTRANTS = new Set(['tk', 'ui-chat', OFFICIAL_CHAT_MODULE, `${OFFICIAL_CHAT_MODULE}/client`])
+function isOfficialChatOwner(entry: FlowEntry): boolean {
+  return (typeof entry.module === 'string' && OFFICIAL_CHAT_MODULES.has(entry.module))
+    || (typeof entry.registrant === 'string' && OFFICIAL_CHAT_REGISTRANTS.has(entry.registrant))
 }
 
 export interface FlowSlots {
@@ -57,7 +74,7 @@ export function compatibleOfficialFlow(entries: readonly FlowEntry[]): FlowEntry
   if (entries.length !== 1) return undefined
   const entry = entries[0]!
   const node = entry.children?.['conversation.chat.node']
-  if (entry.registrant !== 'tk' || (entry.options.priority ?? 0) !== 0
+  if (!isOfficialChatOwner(entry) || (entry.options.priority ?? 0) !== 0
     || entry.locale !== 'chat' || !entry.store || typeof entry.inject !== 'function'
     || !isComponent(entry.component) || node?.kind !== 'keyed' || node.scope !== 'session') return undefined
   return entry

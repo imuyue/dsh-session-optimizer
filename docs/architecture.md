@@ -120,6 +120,8 @@ fork 必须存三样，并在打开时校验：`header.isSeeded = true`、`inher
 
 `HybridSessionPersistence` 占据唯一的 `sessionPersistence` 席位；`cordis.patch.yml` 里的官方 JSONL 条目必须 `disabled: true`。`open` 先查路由表，查不到去另一侧找并自愈路由表。`create` 用 `newSessionBackend`（默认 `sqlite`）。`list` 合并两侧并按 id 去重。路由表损坏只告警，可重建。
 
+0.4 契约下，SQLite 成员实现 `capabilities()`（`delete: true`）与 `reserveDeletion`：预留期间本进程写打开和新建被拒绝，读取与 `stat`/`list` 不受影响；删除时先在连接保持与写租约下清空会话目录，再释放租约并移除目录（POSIX 走 `.deleting-*` 残留目录，Windows 逐项清空后移除空目录，残留目录名均被列表跳过）。持久化写入通过 `notifyFlushed` 上报 `session-persistence/flush`，混合路由的 `drainFlushed` 同时排空两个成员；fork 的 `parentSource.continuation` 由后端从存储读取父前缀后拼上子会话自有事件，混合模式下父在 JSONL、子在 SQLite 时跨后端读取 JSONL 前缀，而父在 SQLite 时子也留在 SQLite。
+
 ## 源码职责
 
 | 文件 | 职责 |

@@ -29,6 +29,11 @@ export const SUPPORTED = [
     sha256: '342d90e4843ff89d91e6fba1d7ad9749f102bb375480667a6197025466230054',
     line: 'new SessionEventStream(this.remote,this.sessionAddress(),{publish:change=>{if(generation!==this.openGeneration||this.events!==events)return;this.acceptEventChange(change)},failed:error=>{this.failEventStream(events,generation,error)',
   },
+  {
+    version: '0.4.0-rc.2',
+    sha256: 'fb4c040aaafa8a0105655cf23a030e021862918c732f175a82e5026b97d01600',
+    line: 'new SessionEventStream(this.remote,this.sessionAddress(),{publish:change=>{if(generation!==this.openGeneration||this.events!==events)return;this.acceptEventChange(change)},failed:error=>{this.failEventStream(events,generation,error)',
+  },
 ]
 
 const CALL = 'new SessionEventStream(this.remote'

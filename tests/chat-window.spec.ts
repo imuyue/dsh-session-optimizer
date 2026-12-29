@@ -76,6 +76,15 @@ describe('phase-one official flow compatibility', () => {
     expect(compatibleOfficialFlow([])).toBeUndefined()
     expect(compatibleOfficialFlow([original, originalEntryCopy()])).toBeUndefined()
   })
+
+  it('accepts the 0.4 ui-chat loader entry without the legacy tk registrant', () => {
+    const real = { ...officialEntry(), registrant: 'ui-chat', module: '@deepseek-ai/dsh-client-ui-chat' }
+    expect(compatibleOfficialFlow([real])).toBe(real)
+    const byModule = { ...officialEntry(), registrant: 'some-other-fiber', module: '@deepseek-ai/dsh-client-ui-chat' }
+    expect(compatibleOfficialFlow([byModule])).toBe(byModule)
+    const foreign = { ...officialEntry(), registrant: 'another-provider', module: 'other-plugin' }
+    expect(compatibleOfficialFlow([foreign])).toBeUndefined()
+  })
 })
 function originalEntryCopy() { return officialEntry() }
 

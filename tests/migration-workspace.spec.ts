@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { cloneWorkspaceAttacher } from '../src/migration-workspace.ts'
+import { cloneWorkspaceAttacher, readWorkspaceMemberships } from '../src/migration-workspace.ts'
 
 const source = 'session-source' as SessionId, copy = 'session-copy' as SessionId
 
@@ -34,5 +34,42 @@ describe('clone Workspace accounting', () => {
     const failure = Error('workspace durable write failed')
     const attachSession = async () => { throw failure }
     await expect(cloneWorkspaceAttacher(() => ({ list: () => [{ sessionIds: [source], attachSession }] }))(source, copy)).rejects.toBe(failure)
+  })
+})
+
+describe('Workspace membership projections across 0.3 and 0.4 shapes', () => {
+  const attachSession = async () => {}
+  it('reads 0.4 workspace paths through the default environment main directory', () => {
+    const mainDirectory = vi.fn((id: string) => {
+      if (id === 'env-1') return '/work/zero-four'
+      throw new Error('EnvironmentUnknownError')
+    })
+    const snapshot = readWorkspaceMemberships(() => ({
+      environments: { mainDirectory },
+      list: () => [
+        { id: 'w1', defaultEnvironmentId: 'env-1', title: 'Project', createdAt: '2026-01-01', updatedAt: '2026-01-02', sessionIds: [source], attachSession },
+        { id: 'w2', defaultEnvironmentId: 'missing', title: 'Gone', createdAt: '2026-01-01', updatedAt: '2026-01-02', sessionIds: [copy], attachSession },
+      ],
+    }), [source, copy])
+    expect(mainDirectory.mock.calls.map(call => call[0])).toEqual(['env-1', 'missing'])
+    expect(snapshot).toEqual({
+      memberships: [
+        { sessionId: source, workspaceId: 'w1' },
+        { sessionId: copy, workspaceId: 'w2' },
+      ],
+      workspaces: [
+        { workspaceId: 'w1', path: '/work/zero-four', title: 'Project', createdAt: '2026-01-01', updatedAt: '2026-01-02', sessionIds: [source] },
+      ],
+    })
+  })
+  it('keeps reading the 0.3 workspace path field when no environments store exists', () => {
+    const snapshot = readWorkspaceMemberships(() => ({
+      list: () => [
+        { id: 'w1', path: '/work/zero-three', title: 'Legacy', createdAt: '2026-01-01', updatedAt: '2026-01-02', sessionIds: [source], attachSession },
+      ],
+    }), [source])
+    expect(snapshot?.workspaces).toEqual([
+      { workspaceId: 'w1', path: '/work/zero-three', title: 'Legacy', createdAt: '2026-01-01', updatedAt: '2026-01-02', sessionIds: [source] },
+    ])
   })
 })
