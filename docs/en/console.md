@@ -39,18 +39,19 @@ Every route except `/migrate` opens databases with `new DatabaseSync(path, { rea
 | view | content |
 | --- | --- |
 | Overview | status line, four counters, per-store space table, effective pragmas behind a details block |
-| Conversion | automatic scan state, skipped count, scan/conversion progress, waiting-for-idle notice, failed items and conversion history |
+| Conversion | direction switch (JSONL → SQLite / SQLite → JSONL), rescan, filter, paginated table, selection, override/new-conversation modes, read-back verification toggle, recent conversions and failures |
 | Latency | window summary, p50/p95/max line chart, six-row statistics table; an empty registry renders "not sampled" |
 | Settings | storage cards (SQLite marked as default), long-conversation stability fixes, language, version and build info, repository link, support and licence |
 | Diagnostics | the ring buffer above |
 
 ## Conversion semantics
 
-* On activation, the plugin uses the DSH Session Controller list plus the Workspace Registry's global archive IDs as the identity set, then intersects it with materialized logs returned by the official JSONL provider. Directory names, orphan files and unreadable logs are excluded; valid subagent sessions follow their `parentSession` chain, and archived subagents remain recoverable candidates. Archived recoverable Sessions remain candidates even when hidden or missing `cwd`.
-* Automatic scanning never deletes provider-held sessions. Wild sessions outside the identity set and valid subagent trees (including cold sessions hidden for missing `cwd`), invalid logs and sessions without durable artifacts are counted as skipped and left untouched. An identity set with no overlap against the target root also leaves every file in place instead of emptying the library. Archived recoverable sessions remain candidates even when hidden or missing `cwd`.
-* Automatic conversion always uses overwrite mode and keeps `session_id`. It stages and verifies the SQLite copy, then moves the original JSONL log to `<jsonlRoot>.replaced/<migrationId>/` so it remains recoverable.
-* A running conversation waits for the official lifecycle to reach a safe point before the write handle is released; the UI reports the wait instead of interrupting the work.
-* A session already routed to a valid SQLite copy is not overwritten by a stale JSONL duplicate.
+* **Manual only; never automatic** — enabling the plugin, background work or switching the new-session format in Settings never moves or converts existing conversations. A conversion runs only when the operator ticks conversations in the Conversion tab and starts it, or explicitly runs CLI `import`/`export`. Unselected sessions are never touched.
+* **Bidirectional conversion and compatibility** — the direction can be `JSONL → SQLite` or `SQLite → JSONL`; sessions not selected stay on their original backend behind the router and remain readable, openable and appendable.
+* **Override (overwrite original conversation)** keeps `session_id`: after verification and publication the original log moves into `<sourceRoot>.replaced/<migrationId>/`, and the new copy is published under the same directory name.
+* **New conversation (create a new conversation)** mints a new id, leaves the original in place and adds one extra conversation to the list (with a `副本-` title prefix), copying owned subagent children along with it.
+* **Busy conversations and handle ownership** — running or queued conversations targeted by this conversion are awaited until idle (up to 30 minutes) and released through their official handle. Conversations opened before lifecycle observation started, whose handle the plugin does not hold, are never forcibly closed: that item fails with an explicit restart prompt.
+* "Already converted" is decided from `originSessionId` in the routing table, not from file names.
 
 Invariants: staging is written before publishing (`<session.db>.importing`, `<session dir>.exporting`), the read-back comparison runs before the rename, the write lease is taken before publishing, and the JSONL side only ever goes through the official provider.
 

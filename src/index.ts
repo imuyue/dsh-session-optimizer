@@ -56,7 +56,7 @@ import { PAGE_TRANSFER_POLICY, registerPageTransferPolicy } from './page-transfe
 import { InlineExecutor, type StorageExecutor } from './executor.ts'
 import { databasePath, decodeSegment, encodeSegment, sessionDir } from './format.ts'
 import { SessionWriteLease } from './lease.ts'
-import { attachMigrationJournal, startAutomaticMigration, waitForAutomaticMigration, type MigrationHost } from './migrate.ts'
+import { attachMigrationJournal, type MigrationHost } from './migrate.ts'
 import { installMigrationRuntime } from './migration-runtime.ts'
 import { cloneWorkspaceAttacher, readWorkspaceMemberships, type MigrationWorkspaceRegistry } from './migration-workspace.ts'
 import { createMigrationHistoryTool } from './migration-history-tool.ts'
@@ -80,18 +80,6 @@ import {
 import { WorkerExecutor } from './worker-client.ts'
 import { warmRecentSessions, type WarmupReport } from './warmup.ts'
 import { installSessionReadWindows, type SessionReadWindowOptions } from './session-read-window.ts'
-
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (signal === undefined) return promise
-  signal.throwIfAborted()
-  return new Promise<T>((resolve, reject) => {
-    const cleanup = (): void => { signal.removeEventListener('abort', abort) }
-    const abort = (): void => { cleanup(); reject(signal.reason) }
-    signal.addEventListener('abort', abort, { once: true })
-    promise.then(value => { cleanup(); resolve(value) }, error => { cleanup(); reject(error) })
-    if (signal.aborted) abort()
-  })
-}
 
 /** Plugin name, also used as the logger prefix. */
 export const name = 'session-persistence-optimizer'
@@ -152,11 +140,12 @@ export interface Config {
    */
   stateDirectory: string
   /**
-   * Automatically migrate eligible existing JSONL sessions into SQLite (needs
-   * `jsonlRoot`). `false` (default) disables automatic migration only: where a
-   * JSONL provider is available (`jsonlRoot` or a standard sibling `sessions`
-   * directory) both backends still mount behind the router so Settings can
-   * switch new-session format in either direction.
+   * Mount the official JSONL provider alongside SQLite behind the router
+   * (needs `jsonlRoot`). Both backends then share one service slot: existing
+   * conversations stay on whichever backend holds them, the conversion console
+   * can move selected conversations in either direction, and Settings can pick
+   * the format for new conversations. Existing sessions are never converted
+   * automatically on mount or enable.
    */
   hybrid: boolean
   /** Backend that receives a session nobody has routed yet. */
@@ -1036,14 +1025,14 @@ async function jsonlProviderAvailable(): Promise<boolean> {
 /**
  * Resolve which mount serves `sessionPersistence`.
  *
- * `hybrid` decides whether JSONL conversations are automatically migrated to
- * SQLite, never whether the operator may choose JSONL for new conversations.
- * Profiles configured only with `root` (the 0.1.32 bundle patch, or an explicit
- * `hybrid: false`) at the standard `<home>/sessions-sqlite` path with an existing
- * sibling `<home>/sessions` directory still mount both backends behind the
- * router so Settings can switch formats in either direction — without moving a
- * single stored session on its own. Custom standalone roots with no JSONL
- * directory configured keep the pure SQLite mount.
+ * Dual-backend routing is chosen whenever SQLite and the official JSONL
+ * provider are both available: `hybrid: true`, an explicit `jsonlRoot`, or the
+ * standard `<home>/sessions-sqlite` + sibling `<home>/sessions` layout (which
+ * also matches a patch that only sets `root`). Mounting both backends lets the
+ * conversion console move selected conversations in either direction and lets
+ * Settings choose the format for new conversations; existing sessions stay
+ * where they are and are never converted automatically. Custom standalone
+ * roots with no JSONL directory configured keep the pure SQLite mount.
  */
 async function resolveDualMountConfig(config: Config): Promise<Config | undefined> {
   if (config.hybrid || config.jsonlRoot !== '') return config
@@ -1350,10 +1339,10 @@ async function mountHybrid(
   }
 
   let catalog = await SessionBackendCatalog.open(stateDirectory)
-  // Automatic-migration mounts pre-scan both providers so the catalog is ready
-  // for the migration runner. A pure format-switch router resolves unknown
-  // sessions lazily on `stat`/`open`/`list`, avoiding a startup walk of JSONL.
-  if (config.hybrid && catalog.size === 0) {
+  // An empty catalog is indexed once from what both providers already hold, so
+  // the router knows each session's backend without probing on every call. This
+  // only records routes; it never reads, rewrites, or converts session logs.
+  if (catalog.size === 0) {
     const rebuilt = await rebuildCatalog(stateDirectory, backends, routerConfig)
     catalog = rebuilt.catalog
     for (const conflict of rebuilt.conflicts) {
@@ -1411,73 +1400,21 @@ async function mountHybrid(
   // operator reads to learn where the next conversation will land, and a profile
   // that saved "jsonl" would otherwise be reported as "sqlite" until the first
   // switch was made in the panel.
-  const modeLabel = config.hybrid ? 'hybrid mode' : 'dual-backend routing (automatic migration off)'
   ctx.logger.info(
-    `${name}: ${modeLabel}, ${catalog.size} routed session(s), catalog "${catalog.location}", new sessions on "${routerConfig.newSessionBackend}"`,
+    `${name}: hybrid mode, ${catalog.size} routed session(s), catalog "${catalog.location}", new sessions on "${routerConfig.newSessionBackend}"`,
   )
-  type SessionCatalog = {
-    list(request: Record<string, never>, signal: AbortSignal): Promise<{
-      items: readonly { sessionId: SessionId; origin?: string; blank: boolean }[]
-    }>
-  }
-  type WorkspaceArchive = { readonly archivedSessionIds: readonly SessionId[] }
-  let resolveIdentityServices!: (services: { catalog: SessionCatalog; workspace: WorkspaceArchive }) => void
-  const identityServicesReady = new Promise<{ catalog: SessionCatalog; workspace: WorkspaceArchive }>(resolve => {
-    resolveIdentityServices = resolve
-  })
-  const identityServicesFiber = ctx.inject(['sessionController', 'workspaceRegistry'], identityCtx => {
-    resolveIdentityServices({
-      catalog: identityCtx.get('sessionController') as SessionCatalog,
-      workspace: identityCtx.get('workspaceRegistry') as WorkspaceArchive,
-    })
-  })
-  ctx.effect(function* () { yield identityServicesFiber.dispose }, `${name} migration identity services`)
-  // The console and activation-time coordinator share the same two mounted
-  // backends and catalog used by the router.
-  const migrations: MigrationHost = {
-    prepareSession: prepareMigrationSession,
-    migrationSessionIds: async signal => {
-      const services = await awaitWithSignal(identityServicesReady, signal)
-      const listSignal = signal ?? new AbortController().signal
-      // This is the same Host catalog consumed by DSH's Session sidebar. The
-      // global archive set adds hidden-but-restorable rows back; intersecting
-      // both with the provider's physical list below excludes orphan log files.
-      const visible = await services.catalog.list({}, listSignal)
-      signal?.throwIfAborted()
-      const ids = new Set(visible.items
-        .filter(item => item.origin !== 'subagent')
-        .map(item => String(item.sessionId)))
-      // Archive is global recoverability state, not Workspace membership or
-      // persistence-root metadata; archived subagents stay recoverable too.
-      // Provider-list intersection below removes stale ids.
-      for (const id of services.workspace.archivedSessionIds) ids.add(String(id))
-      return ids
-    },
-    attachClone: cloneWorkspaceAttacher(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined),
-    catalog,
-    sqlite: { id: 'sqlite', root: console.root, persistence: sqliteMember },
-    jsonl: { id: 'jsonl', root: resolve(config.jsonlRoot), persistence: jsonlMember, compression: 'zstd' },
-  }
-  const automaticMigration = new AbortController()
-  // Mount-focused tests may explicitly disable activation work; production
-  // bundle activation always starts it. The disposer joins the runner so member
-  // providers remain alive until any in-flight item has released its leases.
-  const autoMigrationEnabled = (process.env.NODE_ENV !== 'test' || process.env.DSH_AUTO_MIGRATION_TEST === '1') && config.hybrid
-  if (autoMigrationEnabled) {
-    const automaticJob = startAutomaticMigration(migrations, automaticMigration.signal)
-    ctx.effect(function* () {
-      yield async () => {
-        automaticMigration.abort(new Error('自动会话迁移已随插件卸载停止。'))
-        await waitForAutomaticMigration(automaticJob)
-      }
-    }, `${name} automatic migration`)
-  }
   return {
     ...console,
     preferences: { host: preferences, formats },
     about: pluginAbout,
     workspaceMemberships: ids => readWorkspaceMemberships(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined, ids),
-    migrations,
+    migrations: {
+      prepareSession: prepareMigrationSession,
+      attachClone: cloneWorkspaceAttacher(() => ctx.get('workspaceRegistry') as unknown as MigrationWorkspaceRegistry | undefined),
+      catalog,
+      sqlite: { id: 'sqlite', root: console.root, persistence: sqliteMember },
+      jsonl: { id: 'jsonl', root: resolve(config.jsonlRoot), persistence: jsonlMember, compression: 'zstd' },
+    } satisfies MigrationHost,
   }
 }
 

@@ -69,7 +69,7 @@ it.each(['running', 'queue', 'pendingInput', 'maintenance', 'inbox'] as const)('
   if (reason === 'inbox') f.agent.inbox.hasPending = true
   const notice = vi.fn(), operation = f.watcher.prepare(id, notice)
   await vi.advanceTimersByTimeAsync(0)
-  expect(f.handle.dispose).not.toHaveBeenCalled(); expect(notice).toHaveBeenCalledWith(expect.stringContaining('结束后自动继续'))
+  expect(f.handle.dispose).not.toHaveBeenCalled(); expect(notice).toHaveBeenCalledWith(expect.stringContaining('本次转换将在结束后继续'))
   f.state.running = false; f.state.queue = []; f.state.pendingInput = []; f.agent.phase.kind = 'idle'; f.agent.inbox.hasPending = false
   await vi.advanceTimersByTimeAsync(1000); await operation
   expect(f.handle.dispose).toHaveBeenCalledTimes(1); expect(notice).toHaveBeenLastCalledWith()
@@ -83,19 +83,17 @@ it('rechecks after flush, joins the same pending release and never disposes whil
   f.state.running = false; await vi.advanceTimersByTimeAsync(1000); await first
   expect(f.handle.dispose).toHaveBeenCalledTimes(1)
 })
-it('waits for a preexisting agent to finish its owned lifetime without disposing it', async () => {
+it('does not steal handles created before observation and does not dispose agents on uninstall', async () => {
+  const f = fixture(); f.agents.set(id, f.agent)
+  await expect(f.watcher.prepare(id)).rejects.toThrow('监听启用前')
+  f.watcher.dispose(); expect(f.handle.dispose).not.toHaveBeenCalled(); expect(f.agents.has(id)).toBe(true)
+})
+it('bounds waiting for a busy conversation instead of waiting forever', async () => {
   vi.useFakeTimers()
-  const f = fixture(); f.agents.set(id, f.agent); f.state.running = true
-  const notice = vi.fn(), operation = f.watcher.prepare(id, notice)
-  await vi.advanceTimersByTimeAsync(0)
-  expect(f.handle.dispose).not.toHaveBeenCalled()
-  f.state.running = false
-  await vi.advanceTimersByTimeAsync(1000)
-  expect(f.handle.dispose).not.toHaveBeenCalled()
-  expect(notice).toHaveBeenCalledWith(expect.stringContaining('既有生命周期'))
-  f.agents.delete(id)
-  await vi.advanceTimersByTimeAsync(1000)
-  await operation
+  const f = fixture(); await f.loop.resume(); f.state.running = true
+  const operation = f.watcher.prepare(id), rejected = expect(operation).rejects.toThrow('超过30分钟')
+  await vi.advanceTimersByTimeAsync(30 * 60_000 + 2000)
+  await rejected
   expect(f.handle.dispose).not.toHaveBeenCalled()
 })
 it('aborts passive waiting on uninstall and restores factories', async () => {

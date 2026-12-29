@@ -17,7 +17,7 @@
 | `preparedSessionCacheSize` | `5` | 执行器 LRU 保留的句柄数 |
 | `warmupSessions` | `5` | mount 后预热的会话数；`0` 关闭预热 |
 | `storageThread` | `worker` | `worker` 让 SQLite 调用离开宿主线程，`inline` 仅用于测试 |
-| `hybrid` | `false` | 是否自动把 JSONL 已有会话迁入 SQLite；不影响控制台能否手动切换新会话格式 |
+| `hybrid` | `false` | 挂载官方 JSONL 与 SQLite 组成双后端路由（需要 `jsonlRoot`）；用于互转与切换新会话格式，从不自动迁移已有会话 |
 | `jsonlRoot` | `''` | 双后端路由与转换器使用的 JSONL 根；标准布局下留空会自动识别同级的 `sessions` 目录 |
 | `stateDirectory` | `''` | 路由表、偏好、延迟日志的存放目录；默认 `dirname(root)/session-backends` |
 | `newSessionBackend` | `sqlite` | 双后端路由下新会话初始落在哪个后端（控制台可再切换） |
@@ -38,15 +38,7 @@
 
 ## 补丁文件
 
-`cordis.patch.yml` 关掉官方 JSONL 持久化并挂载本插件。默认补丁会自动打开
-hybrid，并把 DSH 默认的 JSONL 根目录接到 `~/.dsh/sessions`。启用插件后，新会话
-写入 SQLite，插件会以 DSH Session 列表和全局归档 ID 为清单来源，再与 JSONL provider
-实际持有的日志取交集，严格校验后以覆盖模式迁入 SQLite。运行中的对话会等到安全
-释放后再处理；原始日志会移入 `<jsonlRoot>.replaced/<migrationId>/`，不会直接删除。
-未进入转换清单的野会话、异常文件或无效日志只计入跳过并原样保留；即使它们未被当前
-可见列表或归档集合识别，自动扫描也不会删除 provider 持有的任何会话。根目录与当前
-身份没有交集时同样只跳过，避免错误配置清空会话库。归档会话即使缺少 `cwd` 也保留
-转换资格。
+`cordis.patch.yml` 关掉官方 JSONL 持久化并挂载本插件。默认补丁会打开 hybrid 并把 DSH 默认的 JSONL 根目录接到 `~/.dsh/sessions`，因此启用插件后 SQLite 与官方 JSONL 两个后端同时挂在路由表后面：已有会话留在原来所在的后端，正常列出、读取和追加，启用插件不会自动扫描或搬迁任何会话。控制台“对话转换”页可以对勾选的会话手动执行 JSONL → SQLite 或 SQLite → JSONL 转换，设置页可以随时切换新会话的落点格式；两者互不影响。
 
 ```yaml
 - id: session-persistence-jsonl
@@ -60,7 +52,7 @@ hybrid，并把 DSH 默认的 JSONL 根目录接到 `~/.dsh/sessions`。启用�
         jsonlRoot: !!js dshHomePath('sessions')
 ```
 
-自动迁移由 `hybrid` 单独控制，与「新会话用哪种格式」解耦。`hybrid: true` 时插件自动把 JSONL 上属于迁移清单的已有会话迁入 SQLite，此时必须显式给出 `jsonlRoot`，官方 `session-persistence-jsonl` 条目也必须保持挂载但 `disabled: true`（`HybridSessionPersistence` 占用唯一 `sessionPersistence` 席位，官方 provider 由插件在隔离作用域里挂载读取 JSONL 一侧）。`hybrid: false`（默认）**只关闭自动迁移，不再把新会话锁死在 SQLite**：只要显式配置了 `jsonlRoot`，或处于标准默认布局（SQLite 根目录名为 `sessions-sqlite` 且同级 `sessions` 目录已存在，0.1.32 旧补丁只写 `root` 时同样命中），插件都会把 SQLite 和官方 JSONL 两个后端挂在路由表后面，控制台里的 SQLite 与 JSONL 两张格式卡都能随时互相点击切换。已有会话（含尚未迁移的 JSONL 旧会话）留在原后端正常列出、读取和追加，切换只影响之后新建会话的落点，不会触发任何后台搬迁。只有自定义的 SQLite 目录旁没有 `sessions`、也没配 `jsonlRoot`（或官方 JSONL provider 包缺失）时，才退回纯 SQLite 独占挂载，那种情况下 JSONL 卡才不可用。
+`hybrid: true` 时插件把官方 JSONL provider 与 SQLite 同时挂在双后端路由器后面，此时必须显式给出 `jsonlRoot`，官方 `session-persistence-jsonl` 条目也必须保持挂载但 `disabled: true`（`HybridSessionPersistence` 占用唯一 `sessionPersistence` 席位，官方 provider 由插件在隔离作用域里挂载读取 JSONL 一侧）。`hybrid: false`（默认）在显式配置了 `jsonlRoot`，或处于标准默认布局（SQLite 根目录名为 `sessions-sqlite` 且同级 `sessions` 目录已存在，0.1.32 旧补丁只写 `root` 时同样命中）时也会挂载双后端，控制台里的 SQLite 与 JSONL 两张格式卡都能随时互相点击切换、手动转换页也可双向转换。无论 `hybrid` 取何值，插件启用时都**从不自动迁移或转换已有会话**：已有会话留在原后端正常列出、读取和追加，设置页切换只影响之后新建会话的落点；只有用户手动在“对话转换”页勾选会话并点击开始转换，或显式运行命令行 `import`/`export`，才会移动会话数据。只有自定义的 SQLite 目录旁没有 `sessions`、也没配 `jsonlRoot`（或官方 JSONL provider 包缺失）时，才退回纯 SQLite 独占挂载，那种情况下 JSONL 卡才不可用。
 
 ## 控制台偏好
 

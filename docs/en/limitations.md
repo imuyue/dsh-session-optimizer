@@ -46,7 +46,8 @@ Known edges, stated plainly. None of them is a surprise on the right workload, b
 
 ## Hybrid mode and conversion
 
-* Dual-backend routing (including the non-migrating mode when `hybrid: false`) shares the single `sessionPersistence` slot, so the official JSONL entry must stay mounted but `disabled: true`. The two providers run concurrently inside their own isolated scopes with the router forwarding by ownership, but two *active service registrations* cannot compete for the root context's slot.
+* Dual-backend routing shares the single `sessionPersistence` slot, so the official JSONL entry must stay mounted but `disabled: true`. The two providers run concurrently inside their own isolated scopes with the router forwarding by ownership, but two *active service registrations* cannot compete for the root context's slot.
+* The plugin does not provide and never runs automatic migration of existing sessions on enable; existing conversations stay on their original backends, and cross-backend conversion only happens when selected manually (or via CLI `import`/`export`).
 * Conversion between backends requires a `cwd` the target host can express as an absolute path (`C:\APP\x` ↔ `/mnt/c/APP/x`, UNC ↔ `//server/share`). A path that cannot be expressed is a refusal, not a silent rewrite.
 * Override mode moves the original log into `<sourceRoot>.replaced/<migrationId>/`; that directory is the only copy of the pre-conversion bytes and must be kept until the export has been verified.
 

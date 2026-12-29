@@ -78,8 +78,7 @@ dsh-session-optimizer replaces the JSONL session store with a SQLite one, adds a
 ## Install
 
 1. Put the package where your DSH profile resolves plugins (an `npm install` into the profile, or a linked checkout).
-2. Add the patches to `profile/cordis.patch.yml`, disabling the official JSONL row
-   and enabling the plugin's automatic hybrid setup:
+2. Add the patches to `profile/cordis.patch.yml`, disabling the official JSONL row and enabling the plugin's dual-backend hybrid mount:
 
    ```yaml
    - id: session-persistence-jsonl
@@ -93,17 +92,9 @@ dsh-session-optimizer replaces the JSONL session store with a SQLite one, adds a
            jsonlRoot: !!js dshHomePath('sessions')
    ```
 
-3. Restart DSH. The plugin automatically mounts SQLite alongside the existing JSONL
-   library; new conversations go to SQLite by default. It uses DSH's current
-   Session catalog plus recoverable archived IDs to select existing conversations,
-   then validates and migrates them in overwrite mode while preserving their ids.
-   A running conversation waits for a safe idle point, the original JSONL log is
-   retained under `.replaced/`. Wild conversations outside the current selection
-   are skipped and left untouched; automatic migration never deletes provider-held
-   histories. Archived conversations and their subagent children are kept.
+3. Restart DSH. The plugin mounts SQLite alongside the existing JSONL library; new conversations go to SQLite by default and Settings can switch the format for new conversations at any time. **Enabling the plugin never migrates or converts any existing conversation automatically** — existing conversations stay on their original backend and remain listed, readable and appendable.
 
-The console's Conversion tab shows scan, wait and migration progress. The CLI remains
-available for manually managing other roots:
+To move specific conversations to the other format, open the console's Conversion tab, choose the direction (`JSONL → SQLite` or `SQLite → JSONL`) and mode (overwrite original or create a copy), tick the conversations and start manually. The CLI remains available for handling other roots:
 
 ```bash
 dsh-session-optimizer import --from ~/.dsh/sessions --to ~/.dsh/sessions-sqlite

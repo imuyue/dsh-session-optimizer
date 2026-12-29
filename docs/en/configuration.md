@@ -17,7 +17,7 @@ The plugin is configured through its Cordis entry in `profile/cordis.patch.yml`.
 | `preparedSessionCacheSize` | `5` | open handles kept in the executor LRU |
 | `warmupSessions` | `5` | sessions preloaded after mount; `0` disables warmup |
 | `storageThread` | `worker` | `worker` moves SQLite calls off the host thread; `inline` is for tests |
-| `hybrid` | `false` | whether existing JSONL sessions are migrated automatically; never controls whether Settings can switch the new-session format |
+| `hybrid` | `false` | mount the official JSONL provider alongside SQLite behind the router (needs `jsonlRoot`); enables conversion and format switching for new sessions, and never migrates existing sessions automatically |
 | `jsonlRoot` | `''` | JSONL root used by the dual-backend router and converter; in the standard layout an empty value auto-detects a sibling `sessions` directory |
 | `stateDirectory` | `''` | where the routing table, preferences and latency journal live; default `dirname(root)/session-backends` |
 | `newSessionBackend` | `sqlite` | initial backend for new sessions under dual-backend routing (switchable in the console) |
@@ -38,20 +38,7 @@ Finally, whole-log paged assembly (`assemblePaged` / `loadSessionPaged`) no long
 
 ## Patch file
 
-`cordis.patch.yml` disables the official JSONL persistence and mounts this one. The
-default patch enables hybrid mode and points at DSH's default `~/.dsh/sessions`
-root. When enabled, the plugin takes the DSH Session Controller list plus the
-Workspace Registry's global archive IDs as its identity set, then intersects that
-set with logs actually held by the JSONL provider and strictly reads each source.
-This excludes orphan files without discarding hidden but recoverable archived
-Sessions, including headers without a `cwd`. Live conversations wait for a safe
-release before overwrite migration to SQLite. The old JSONL log is moved to
-`<jsonlRoot>.replaced/<migrationId>/`; it is not deleted. Wild sessions, unusual
-files and invalid logs outside the migration selection are counted as skipped and
-left untouched. Automatic scanning never deletes any provider-held session, even
-when it is absent from the visible list or archive set. A root with no overlap
-with the current identity set is also left untouched, protecting against a
-misconfigured root. Archived sessions remain eligible even without `cwd`.
+`cordis.patch.yml` disables the official JSONL persistence and mounts this one. The default patch enables hybrid mode and points at DSH's default `~/.dsh/sessions` root, so both SQLite and the official JSONL provider are mounted behind the router. Existing conversations stay on whichever backend holds them and remain listed, readable and appendable; enabling the plugin never scans or moves sessions automatically. Use the console's Conversion tab to manually convert selected conversations in either direction (JSONL → SQLite or SQLite → JSONL), and Settings to pick the format for new conversations; the two are independent.
 
 ```yaml
 - id: session-persistence-jsonl
@@ -65,7 +52,7 @@ misconfigured root. Archived sessions remain eligible even without `cwd`.
         jsonlRoot: !!js dshHomePath('sessions')
 ```
 
-Automatic migration is controlled solely by `hybrid` and is decoupled from "which format new conversations use". With `hybrid: true` the plugin automatically migrates eligible existing JSONL conversations into SQLite; this requires an explicit `jsonlRoot`, and the official `session-persistence-jsonl` entry must stay mounted but `disabled: true` (`HybridSessionPersistence` occupies the single `sessionPersistence` slot while the plugin mounts the official provider inside an isolated scope to read and write the JSONL side). `hybrid: false` (the default) **only turns automatic migration off; it no longer locks new conversations to SQLite**: whenever `jsonlRoot` is explicitly configured, or the standard default layout is present (the SQLite root is named `sessions-sqlite` and a sibling `sessions` directory exists — which also matches a 0.1.32 patch that set only `root`), the plugin mounts both SQLite and the official JSONL provider behind the router, and both format cards in Settings can be clicked to switch at any time. Existing conversations (including not-yet-migrated JSONL logs) stay on their original backend and remain listed, readable, and appendable; switching changes only where future sessions are created and never starts a background move. Only a custom SQLite directory with no sibling `sessions` and no configured `jsonlRoot` (or a missing official JSONL provider package) falls back to a pure SQLite standalone mount, and only then is the other card disabled.
+With `hybrid: true` the plugin mounts the official JSONL provider alongside SQLite behind the dual-backend router; this requires an explicit `jsonlRoot`, and the official `session-persistence-jsonl` entry must stay mounted but `disabled: true` (`HybridSessionPersistence` occupies the single `sessionPersistence` slot while the plugin mounts the official provider inside an isolated scope to read and write the JSONL side). With `hybrid: false` (the default) the plugin still mounts both SQLite and the official JSONL provider whenever `jsonlRoot` is explicitly configured or the standard default layout is present (the SQLite root is named `sessions-sqlite` and a sibling `sessions` directory exists — which also matches a 0.1.32 patch that set only `root`), so both format cards in Settings can be switched and the Conversion tab can convert in either direction. Regardless of `hybrid`, the plugin **never migrates or converts existing conversations automatically on enable**: existing sessions stay on their original backend and remain listed, readable, and appendable, and changing the Settings format only affects where future sessions are created. Session data moves only when the operator selects conversations in the Conversion tab and starts a run, or explicitly runs the CLI `import`/`export`. Only a custom SQLite directory with no sibling `sessions` and no configured `jsonlRoot` (or a missing official JSONL provider package) falls back to a pure SQLite standalone mount, and only then is the other card disabled.
 
 ## Console preferences
 

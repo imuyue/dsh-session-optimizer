@@ -79,8 +79,7 @@ dsh-session-optimizer 把 JSONL 会话存储换成 SQLite，在 DSH Web 界面�
 
 1. 把包放到 DSH profile 能解析插件的位置（在 profile 里 `npm install`，或链接本地检出）。
 
-2. 在 `profile/cordis.patch.yml` 里加补丁，关掉官方 JSONL 行并启用本插件的
-   自动 hybrid 配置：
+2. 在 `profile/cordis.patch.yml` 里加补丁，关掉官方 JSONL 行并启用本插件的双后端混合挂载配置：
 
    ```yaml
    - id: session-persistence-jsonl
@@ -94,13 +93,9 @@ dsh-session-optimizer 把 JSONL 会话存储换成 SQLite，在 DSH Web 界面�
            jsonlRoot: !!js dshHomePath('sessions')
    ```
 
-3. 重启 DSH。插件会自动同时挂载 SQLite 和原有 JSONL 会话库；新会话默认写入
-   SQLite，并以 DSH 当前会话列表及可恢复归档为清单，在后台扫描、校验和迁移已有
-   有效会话。转换始终保留会话 ID，采用覆盖模式；运行中的会话会等待安全空闲点，
-   旧 JSONL 日志会移入 `.replaced/` 备份目录。未被当前会话清单、归档或有效子代理树
-   识别的野会话只跳过并原样保留；自动迁移不会删除 provider 持有的会话。
+3. 重启 DSH。插件会自动同时挂载 SQLite 和原有 JSONL 会话库；新会话默认写入 SQLite，设置页可随时切换新会话格式。**启用插件不会自动迁移或转换任何已有会话**——已有会话一直留在原后端，正常列出、读取和追加。
 
-控制台的“对话转换”页显示扫描、等待和转换进度。手动维护其他目录时仍可使用命令行：
+需要把指定会话换成另一种格式时，在控制台的“对话转换”页选择方向（`JSONL → SQLite` 或 `SQLite → JSONL`）、模式（覆盖原对话或创建副本）并勾选会话后手动开始；也可以继续使用命令行处理其他目录：
 
 ```bash
 dsh-session-optimizer import --from ~/.dsh/sessions --to ~/.dsh/sessions-sqlite
