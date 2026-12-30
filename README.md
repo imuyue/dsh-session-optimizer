@@ -9,7 +9,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D24.22.3-3c873a.svg" alt="node"></a>
   <a href="https://github.com/imuyue/dsh-session-optimizer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/imuyue/dsh-session-optimizer/ci.yml?label=ci" alt="ci"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%3E%3D0.3.0--rc.2-4b5563.svg" alt="dsh"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/dsh-%3E%3D0.3.0--rc.2-4b5563.svg" alt="dsh"></a></a>
+  [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/imuyue/dsh-session-optimizer)</a>
 </p>
 
 <p align="center"><a href="README.en.md">English</a></p>
